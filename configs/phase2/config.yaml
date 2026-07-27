@@ -1,0 +1,83 @@
+experiment:
+    project: "GVC1D"
+    name: "GVC1D"
+    output_dir: "output"
+    eval_every: 5_000
+    generate_every: 1_000
+    log_every: 50
+    log_grad_norm_every: 1_000
+    resume: True
+    init_weight: ""
+
+model:
+    # ['codec_module', 'global_atten_module','memory_module'] 
+    training_module: 'None'
+    memory:
+        use_memory: False
+        memory_num: 32
+        memory_dim: 512
+        total_memory_num: 512
+        memory_layers: 8
+    global_atten:
+        use_global_atten: False
+        decoder_global_attention_block_idx: [7,15,23]
+        encoder_global_attention_block_idx: [5,11]
+    hyperprior:
+        use_hyperprior: True
+        z_channel: 128
+        N: 128 
+    vq_model:
+        quantize_mode: vae
+        token_size: 16
+        # vit arch
+        vit_enc_model_size: "base"
+        vit_dec_model_size: "large"
+        vit_enc_patch_size: 16
+        vit_dec_patch_size: 16
+        num_latent_tokens: 32
+
+losses:
+    lmbdas: [0.07,1.5]
+    discriminator_factor: 1.0
+    discriminator_weight: 0.1
+    perceptual_loss: "lpips_mix-convnext_s-1.0-0.1"
+    lecam_regularization_weight: 0.001
+    logvar_init: 0.0
+
+I_frame_codec:
+    config: "modeling/dlf/codec_sq_fixbpp_for_test.yaml"
+    ckpt: "ckpts/I_frame/DLF.ckpt"
+
+dataset:
+    train_path: "datasets/vimeo_train_jpg/video/vimeo_train_jpg"
+    # train_path: "datasets/vimeo_train32_360p_2/video/vimeo_train32_360p_2"
+    # train_path: "datasets/openvid_train.txt"
+    test_path: "datasets/PNG_BT709/UVG"
+    num_workers_per_gpu: 4
+    sequence_repeat: 1
+    preprocessing:
+        crop_size: 256
+
+optimizer:
+    name: adamw 
+    params:
+        learning_rate: 1e-4
+        discriminator_learning_rate: 1e-4
+        beta1: 0.9
+        beta2: 0.999
+        weight_decay: 1e-4
+
+training:
+    save_every_steps: -1
+    cascade_group: -1
+    scheduling: "codec_stage1_init"
+    checkpoint_save_interval: 1
+    gradient_accumulation_steps: 1
+    per_gpu_batch_size: 32
+    mixed_precision: "bf16"
+    enable_tf32: True
+    enable_wandb: False
+    use_ema: False
+    seed: 42
+    num_generated_images: 2
+    max_grad_norm: 0.2

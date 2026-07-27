@@ -1,0 +1,18 @@
+*.log
+__pycache__/
+*.py[cod]
+*.pth
+*.ckpt
+
+/.claude/
+/ckpts/
+/models/
+/output/
+/outputs/
+/results/
+/wandb/
+
+# These small pretrained metric weights are part of the source distribution.
+!modeling/dlf/src/taming/modules/autoencoder/lpips/vgg.pth
+!modeling/modules/lpips_alex/weights/
+!modeling/modules/lpips_alex/weights/**
