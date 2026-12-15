@@ -320,7 +320,8 @@ def state0(args, model, metric, items, args_clip, rec):
     pos = model.decoder.positional_embedding[1:1 + grid * grid].detach().to(dtype)  # [256,D]
     mask_tok = model.decoder.mask_token.detach()
     g = torch.Generator(device="cpu").manual_seed(args.seed)
-    rand_tok = (torch.randn_like(mask_tok, generator=g) * mask_tok.std()).to(args.device)
+    rand_tok = (torch.randn(mask_tok.shape, generator=g, dtype=torch.float32)
+                * mask_tok.detach().float().cpu().std()).to(device=args.device, dtype=dtype)
     recs = []
     for frame_idx in sorted(items):
         item = items[frame_idx]
