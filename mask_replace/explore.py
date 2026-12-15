@@ -362,7 +362,8 @@ def main():
                         best_step=best_step, best_loss=best_loss,
                         w_norm=float(W.norm().item()),
                         top1_energy=float((S[0] ** 2 / (S ** 2).sum().clamp_min(1e-12)).item()),
-                        top16_energy=float((S[:min(16, S.numel())] ** 2 / (S ** 2).sum().clamp_min(1e-12)).item()))
+                        top16_energy=float(((S[:min(16, S.numel())] ** 2).sum() /
+                                            (S ** 2).sum().clamp_min(1e-12)).item()))
 
                 # cache cross-clip pool for qps 0,7 frames 1-4
                 if qp in (0, 7):
