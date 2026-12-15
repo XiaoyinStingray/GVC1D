@@ -19,7 +19,7 @@ STEPS=${MASK_STEPS:-20}
 VIDEO_STEPS=${MASK_VIDEO_STEPS:-10}
 MAX_S1=${MASK_MAX_FRAMES_S1:-0}
 MAX_VID=${MASK_MAX_FRAMES_VIDEO:-0}
-LR=${MASK_LR:-0.01}
+LR=${MASK_LR:-0.002}
 
 COMMON=(--dataset "${MASK_DATASET:-HEVC_B}" --out_root "$OUT" --tag "$TAG"
         --clips "${CLIPS[@]}" --frames "${FRAMES[@]}" --qps "${QPS[@]}"

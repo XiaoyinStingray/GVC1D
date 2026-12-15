@@ -207,8 +207,10 @@ def fit_ridge(enc_list, target_list, lam=1.0, max_tokens=16384, seed=0, device="
     Bmat = Xn.T @ Yc
     W  = torch.linalg.solve(A, Bmat)  # [768,1024]
     fit_mse = float(((Xn @ W + my - Y) ** 2).mean().item())
+    target_var = float(Y.var(dim=0).mean().item()) + 1e-12
     return dict(mx=mx.detach().cpu(), sx=sx.detach().cpu(),
-                my=my.detach().cpu(), W=W.detach().cpu(), fit_mse=fit_mse)
+                my=my.detach().cpu(), W=W.detach().cpu(), fit_mse=fit_mse,
+                target_var=target_var, fit_r2=1.0 - fit_mse / target_var)
 
 
 def apply_ridge(ridge, enc_tokens_cpu, device):
@@ -358,6 +360,9 @@ def optimize_delta(args, model, metric, items, frames_used, granularity, rec, cl
     opt = torch.optim.Adam([delta], lr=args.lr)
     n_frames = len(frames_used)
     trace = []
+    best_loss = float("inf")
+    best_delta = delta.detach().clone()
+    best_step = -1
     t0 = time.time()
     for step in range(args.steps):
         opt.zero_grad(set_to_none=True)
@@ -371,13 +376,19 @@ def optimize_delta(args, model, metric, items, frames_used, granularity, rec, cl
             loss = opt_loss(metric, item["target"], pred, args.loss) / n_frames
             loss.backward()
             step_loss += float(loss.detach().item())
-        opt.step()
         trace.append(step_loss)
+        if step_loss < best_loss:
+            best_loss = step_loss
+            best_delta = delta.detach().clone()
+            best_step = step
+        opt.step()
         if step == 0 or (step + 1) % max(1, args.steps // 5) == 0 or step == args.steps - 1:
             log(f"opt {granularity} clip={clip} qp={qp} frames={frames_used} "
-                f"step={step+1}/{args.steps} loss={step_loss:.5f} |delta|={delta.norm().item():.5f}")
+                f"step={step+1}/{args.steps} loss={step_loss:.5f} best={best_loss:.5f}@{best_step} "
+                f"|delta|={delta.norm().item():.5f}")
+    delta = best_delta
     delta_cpu = delta.detach().squeeze(0).squeeze(0).cpu().float()
-    # evaluate on all frames_used with fixed delta
+    # evaluate on all frames_used with best delta
     with torch.no_grad():
         for frame_idx in frames_used:
             item = items[frame_idx]
@@ -389,8 +400,9 @@ def optimize_delta(args, model, metric, items, frames_used, granularity, rec, cl
             rec.add(
                 clip=clip, qp=qp, frame=frame_idx, variant="opt_mask",
                 granularity=granularity, frames_used=frames_used,
-                steps=args.steps, lr=args.lr, loss_type=args.loss,
+                steps=args.steps, best_step=best_step, lr=args.lr, loss_type=args.loss,
                 delta_norm=float(delta_cpu.norm().item()),
+                best_loss=float(best_loss),
                 lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"], msssim=m["msssim"],
                 lpips_before=item["baseline_metrics"]["lpips"],
                 dists_before=item["baseline_metrics"]["dists"],
@@ -485,9 +497,18 @@ def state_replace(args, model, metric, items, clip, qp, rec, mode):
         ridge = fit_ridge(enc_list, tgt_list, lam=args.ridge_lam,
                           max_tokens=args.ridge_max_tokens, seed=args.seed,
                           device=device)
-        log(f"s2 ridge clip={clip} qp={qp} fit_mse={ridge['fit_mse']:.6f}")
+        log(f"s2 ridge clip={clip} qp={qp} fit_mse={ridge['fit_mse']:.6f} "
+            f"r2={ridge['fit_r2']:.4f}")
         rec.add(clip=clip, qp=qp, variant="ridge_fit", fit_mse=ridge["fit_mse"],
-                lam=args.ridge_lam)
+                fit_r2=ridge["fit_r2"], lam=args.ridge_lam)
+        # token scale diagnostics
+        if enc_list:
+            enc_norm = float(enc_list[0].float().norm(dim=-1).mean().item())
+            tgt_norm = float(tgt_list[0].float().norm(dim=-1).mean().item())
+            mask_norm = float(model.decoder.mask_token.detach().float().norm().item())
+            rec.add(clip=clip, qp=qp, variant="token_stats",
+                    enc_token_norm=enc_norm, target_token_norm=tgt_norm,
+                    mask_token_norm=mask_norm)
         for f in frames_sorted:
             proj = apply_ridge(ridge, items[f]["enc_tokens"], device)
             content[f] = proj.to(device=device, dtype=dtype)
@@ -571,7 +592,7 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps", type=int, default=20, help="s1 per-frame / general opt steps")
     p.add_argument("--video_steps", type=int, default=10, help="s1 video-shared opt steps (0=disable)")
-    p.add_argument("--lr", type=float, default=0.01)
+    p.add_argument("--lr", type=float, default=0.002)
     p.add_argument("--loss", default="lpips_dists", choices=["lpips_dists", "mse"])
     p.add_argument("--max_frames_s1", type=int, default=0)
     p.add_argument("--max_frames_video", type=int, default=0)
