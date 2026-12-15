@@ -31,6 +31,7 @@ os.chdir(ROOT)
 
 from modeling.GVC1D import GVC1D
 from modeling.dlf.src.models.codec_sq_fixbpp import Codec
+from modeling.modules import global_attention as ga_module
 from evaluator import VideoMetric_test
 from data.test_dataset_resize import test_dataset_resize
 
@@ -318,7 +319,10 @@ def main():
                                            "orig_eval", rec, args.eval_p)
 
         # ---------------- fine-tune decoder + adapter W,b ----------------
-        # move decoder to float32 for stable optimization
+        # move decoder to float32 for stable optimization; flash-attn only supports fp16/bf16,
+        # so temporarily use eager attention for the small 256x256 training crops
+        old_flash_flag = ga_module._HAS_FLASH_ATTN
+        ga_module._HAS_FLASH_ATTN = False
         model.decoder.float()
         for p_ in model.decoder.parameters():
             p_.requires_grad_(True)
@@ -393,6 +397,7 @@ def main():
         rec.add(probe="checkpoint", path=str(ckpt_path))
 
         # evaluate fine-tuned decoder on same fixed test contexts
+        ga_module._HAS_FLASH_ATTN = old_flash_flag
         model.decoder.half()
         ft_results = []
         if not args.skip_eval:
