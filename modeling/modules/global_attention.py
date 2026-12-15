@@ -6,6 +6,12 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from collections import OrderedDict
 from einops import rearrange
 
+try:
+    from transformers.utils import is_flash_attn_2_available
+    _HAS_FLASH_ATTN = is_flash_attn_2_available()
+except Exception:
+    _HAS_FLASH_ATTN = False
+
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
     This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
@@ -142,9 +148,10 @@ class VisionAttention(nn.Module):
         query_states = query_states.transpose(1, 2)
         key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
-        # flash attention 2
-        if self.training:
-            attention_interface = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
+        # flash attention 2 (use it for both training and evaluation/inference;
+        # fall back to eager only when flash-attn is unavailable)
+        if _HAS_FLASH_ATTN:
+            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
         else:
             attention_interface: Callable = eager_attention_forward
         attn_output, _ = attention_interface(
