@@ -13,7 +13,7 @@ echo "[ft2_driver] tag=$TAG $(date)" | tee "$LOG/${TAG}_driver.log"
   --train_extra_parts /gdata1/zhaojy/datasets/progvc720/part_0005 \
   --train_clips "${FT_TRAIN_CLIPS:-2048}" \
   --val_clips "${FT_VAL_CLIPS:-64}" \
-  --steps "${FT_STEPS:-50000}" \
+  --steps "${FT_STEPS:-100000}" \
   --lr_decoder "${FT_LR_DECODER:-2e-5}" \
   --lr_adapter "${FT_LR_ADAPTER:-2e-4}" \
   --warmup_steps "${FT_WARMUP:-200}" \
