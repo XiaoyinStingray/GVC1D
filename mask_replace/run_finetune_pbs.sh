@@ -10,7 +10,7 @@ echo "[ft_driver] tag=$TAG $(date)" | tee "$LOG/${TAG}_driver.log"
 "$PY" -u "$SCRIPT" \
   --tag "$TAG" --out_root "$OUT" --gpu 0 \
   --train_clips "${FT_TRAIN_CLIPS:-64}" \
-  --steps "${FT_STEPS:-800}" \
+  --steps "${FT_STEPS:-1200}" \
   --lr_decoder "${FT_LR_DECODER:-5e-5}" \
   --lr_adapter "${FT_LR_ADAPTER:-2e-4}" \
   > "$LOG/${TAG}.log" 2>&1
