@@ -84,7 +84,7 @@ def optimize_delta_probe(model, metric, item, device, mode, steps, lr, loss_type
         sched.step()
     delta = best_delta
     # evaluate best delta
-    m = eval_mask(model, item, device,
+    m = eval_mask(model, metric, item, device,
                   lambda mask_in, d=delta: mask_in + d.to(mask_in.dtype))
     if mode == "global":
         dnorm = float(delta.norm().item())
@@ -136,7 +136,7 @@ def state_p2_additive(args, model, metric, items, clip, qp, rec):
                 continue
             def tf(mask_in, g=g, r_cont=r_cont):
                 return mask_in + g * r_cont.to(dtype=mask_in.dtype)
-            m = eval_mask(model, item, device, tf)
+            m = eval_mask(model, metric, item, device, tf)
             rec.add(probe="p2_additive", clip=clip, qp=qp, frame=f, g=float(g),
                     lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
                     msssim=m["msssim"], delta_lpips=m["lpips"] - base["lpips"],
