@@ -514,35 +514,42 @@ def state_replace(args, model, metric, items, clip, qp, rec, mode):
             content[f] = proj.to(device=device, dtype=dtype)
 
     fractions = args.fractions
+    mask_content_norm = float(decoder.mask_token.detach().float().norm().item())
     recs = []
     for f in frames_sorted:
         item = items[f]
         target = item["target"]
-        # baseline p=0 record comes from baseline metrics (no transform needed)
         base = item["baseline_metrics"]
-        recs.append(rec.add(clip=clip, qp=qp, frame=f, variant=f"s{mode}_replace",
-                            fraction=0.0, lpips=base["lpips"], dists=base["dists"],
-                            psnr=base["psnr"], msssim=base["msssim"],
-                            bpp=item["baseline_bpp"]))
-        repl_content = content[f] + pos_mask.unsqueeze(0)  # [N,256,D]
-        for frac in fractions:
-            if frac <= 0.0:
-                continue
-            sel = make_selection(N, grid, frac, seed=args.seed + 1000 + f).to(device)
-            sel = sel.unsqueeze(-1)
-            def tf(mask_in, sel=sel, repl=repl_content):
-                return torch.where(sel, repl.to(dtype=mask_in.dtype), mask_in)
-            with torch.no_grad():
-                out, _ = decode_with_mask_transform(model, item, device, tf)
-                m = compute_metrics(metric, target, out)
-            recs.append(rec.add(
-                clip=clip, qp=qp, frame=f, variant=f"s{mode}_replace",
-                fraction=frac, selected_frac=float(sel.float().mean().item()),
-                **m,
-                delta_lpips=m["lpips"] - base["lpips"],
-                delta_dists=m["dists"] - base["dists"],
-                bpp=item["baseline_bpp"],
-            ))
+        raw_content = content[f].float()  # [N,256,D]
+        norm_content = raw_content * (mask_content_norm /
+                                       raw_content.norm(dim=-1, keepdim=True).clamp_min(1e-6))
+        norm_content = norm_content.to(dtype=dtype)
+        raw_content = raw_content.to(dtype=dtype)
+        for suffix, content_mode in (("", raw_content), ("_norm", norm_content)):
+            variant = f"s{mode}_replace{suffix}"
+            recs.append(rec.add(clip=clip, qp=qp, frame=f, variant=variant,
+                                fraction=0.0, lpips=base["lpips"], dists=base["dists"],
+                                psnr=base["psnr"], msssim=base["msssim"],
+                                bpp=item["baseline_bpp"]))
+            repl_content = content_mode + pos_mask.unsqueeze(0)
+            for frac in fractions:
+                if frac <= 0.0:
+                    continue
+                sel = make_selection(N, grid, frac, seed=args.seed + 1000 + f).to(device)
+                sel = sel.unsqueeze(-1)
+                def tf(mask_in, sel=sel, repl=repl_content):
+                    return torch.where(sel, repl.to(dtype=mask_in.dtype), mask_in)
+                with torch.no_grad():
+                    out, _ = decode_with_mask_transform(model, item, device, tf)
+                    m = compute_metrics(metric, target, out)
+                recs.append(rec.add(
+                    clip=clip, qp=qp, frame=f, variant=variant,
+                    fraction=frac, selected_frac=float(sel.float().mean().item()),
+                    **m,
+                    delta_lpips=m["lpips"] - base["lpips"],
+                    delta_dists=m["dists"] - base["dists"],
+                    bpp=item["baseline_bpp"],
+                ))
     return recs
 
 
