@@ -10,7 +10,7 @@ PY=/gdata1/zhaojy/envs/ProjectGVC1D/venv/bin/python
 SCRIPT=/ghome/zhaojy/tasks/ProjectGVC1D/mask_replace/run.py
 TAG=${MASK_TAG:-pbs_$(date +%Y%m%d_%H%M%S)}
 read -r -a CLIPS <<< "${MASK_CLIPS:-0 1 2 3 4}"
-read -r -a FRAMES <<< "${MASK_FRAMES:-1-8}"
+read -r -a FRAMES <<< "${MASK_FRAMES:-1-4}"
 read -r -a QPS <<< "${MASK_QPS:-0 2 4 7}"
 read -r -a STATES0 <<< "${MASK_GPU0_STATES:-s0 s1}"
 read -r -a STATES1 <<< "${MASK_GPU1_STATES:-s2 s3}"
