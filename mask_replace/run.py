@@ -114,7 +114,7 @@ class Recorder:
     def write_summary(self, summary):
         p = self.dir / f"{self.state}_{self.tag}.summary.json"
         with open(p, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2, ensure_ascii=False)
+            json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
         return p
 
 
