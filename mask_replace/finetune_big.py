@@ -141,12 +141,23 @@ def make_cache_from_items(items):
     return cache
 
 
+def cast_item_for_decoder(item, dtype, device):
+    out = dict(item)
+    out["z"] = item["z"].to(device=device, dtype=dtype)
+    out["cond"] = {k: (v.to(device=device, dtype=dtype) if torch.is_tensor(v) else v)
+                   for k, v in item["cond"].items()}
+    ltf = item.get("long_term_feature", None)
+    out["long_term_feature"] = ltf.to(device=device, dtype=dtype) if torch.is_tensor(ltf) else ltf
+    return out
+
+
 def eval_cache_adapter(args, model, metric, cache, adapter, probe_name, rec, p_values,
                        baseline_p0=False, max_items=0):
     device = args.device
     decoder = model.decoder
     grid = decoder.grid_size
     dtype = decoder.mask_token.dtype
+    dec_dtype = next(decoder.parameters()).dtype
     items = sorted(cache.items(), key=lambda kv: kv[0])
     if max_items and max_items > 0:
         items = items[:max_items]
@@ -160,12 +171,13 @@ def eval_cache_adapter(args, model, metric, cache, adapter, probe_name, rec, p_v
         for key, item in items:
             cname, qp, f = key
             base = item.get("baseline_metrics", None)
+            item_dec = cast_item_for_decoder(item, dec_dtype, device)
             N = item["z"].shape[0]
             for p in p_values:
                 if p <= 0.0 and baseline_p0 and base is not None:
                     m = base
                 elif p <= 0.0:
-                    pred, _ = decode_with_mask_transform(model, item, device, None)
+                    pred, _ = decode_with_mask_transform(model, item_dec, device, None)
                     m = compute_metrics(metric, item["target"], pred)
                 else:
                     sel = make_selection(N, grid, p, seed=args.seed + 1000 + f).to(device).unsqueeze(-1)
@@ -174,7 +186,7 @@ def eval_cache_adapter(args, model, metric, cache, adapter, probe_name, rec, p_v
                     repl = (content.float() + pos.float().unsqueeze(0)).to(dtype=dtype)
                     def tf(mask_in, sel=sel, repl=repl):
                         return torch.where(sel, repl.to(dtype=mask_in.dtype), mask_in)
-                    pred, _ = decode_with_mask_transform(model, item, device, tf)
+                    pred, _ = decode_with_mask_transform(model, item_dec, device, tf)
                     m = compute_metrics(metric, item["target"], pred)
                 row = dict(probe=probe_name, clip=cname, qp=qp, frame=f, p=float(p),
                            lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
@@ -196,6 +208,7 @@ def eval_token_controls(args, model, metric, cache, adapter, probe_name, rec, p=
     decoder = model.decoder
     grid = decoder.grid_size
     dtype = decoder.mask_token.dtype
+    dec_dtype = next(decoder.parameters()).dtype
     items = sorted(cache.items(), key=lambda kv: kv[0])[:max_items]
     if len(items) < 2:
         return []
@@ -210,6 +223,7 @@ def eval_token_controls(args, model, metric, cache, adapter, probe_name, rec, p=
     with torch.no_grad():
         for i, (key, item) in enumerate(items):
             cname, qp, f = key
+            item_dec = cast_item_for_decoder(item, dec_dtype, device)
             N = item["z"].shape[0]
             sel = make_selection(N, grid, p, seed=args.seed + 1000 + f).to(device).unsqueeze(-1)
             true_c = contents[i]
@@ -221,7 +235,7 @@ def eval_token_controls(args, model, metric, cache, adapter, probe_name, rec, p=
             for cname_ctrl, content in [("true", true_c), ("shuffled", shuf), ("wrong_frame", wrong_c)]:
                 def tf(mask_in, sel=sel, repl=content):
                     return torch.where(sel, repl.to(dtype=mask_in.dtype), mask_in)
-                pred, _ = decode_with_mask_transform(model, item, device, tf)
+                pred, _ = decode_with_mask_transform(model, item_dec, device, tf)
                 m = compute_metrics(metric, item["target"], pred)
                 row = dict(probe=probe_name, control=cname_ctrl, clip=cname, qp=qp, frame=f,
                            p=p, lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
