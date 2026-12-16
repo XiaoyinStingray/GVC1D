@@ -18,32 +18,105 @@ def load_codebook(path, device="cpu"):
     return centroids.float().to(device), meta
 
 
+class VQEncoderProj(nn.Module):
+    """PCA-base linear projection + zero-init nonlinear residual MLP (1024 -> d)."""
+
+    def __init__(self, in_dim, vq_dim, hidden=1024):
+        super().__init__()
+        self.base = nn.Linear(in_dim, vq_dim, bias=True)
+        self.res = nn.Sequential(
+            nn.LayerNorm(vq_dim),
+            nn.Linear(vq_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, vq_dim),
+        )
+        nn.init.zeros_(self.res[-1].weight)
+        nn.init.zeros_(self.res[-1].bias)
+
+    def forward(self, x):
+        z = self.base(x)
+        return z + self.res(z)
+
+
+class VQDecoderProj(nn.Module):
+    """PCA-base linear deprojection + zero-init nonlinear residual MLP (d -> 1024)."""
+
+    def __init__(self, vq_dim, out_dim, hidden=1024):
+        super().__init__()
+        self.base = nn.Linear(vq_dim, out_dim, bias=True)
+        self.res = nn.Sequential(
+            nn.LayerNorm(vq_dim),
+            nn.Linear(vq_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, out_dim),
+        )
+        nn.init.zeros_(self.res[-1].weight)
+        nn.init.zeros_(self.res[-1].bias)
+
+    def forward(self, z):
+        return self.base(z) + self.res(z)
+
+
+def _get_runtime_proj(cb_meta, proj, device, enc=True):
+    if enc:
+        key = f"_runtime_enc_{str(device)}"
+        if key in cb_meta:
+            return cb_meta[key]
+        mod = VQEncoderProj(int(proj["in_dim"]), int(proj["vq_dim"]),
+                            int(proj.get("hidden", 1024))).to(device).float()
+        mod.load_state_dict(proj["enc_state_dict"], strict=True)
+        mod.eval()
+        for q in mod.parameters():
+            q.requires_grad_(False)
+        cb_meta[key] = mod
+        return mod
+    key = f"_runtime_dec_{str(device)}"
+    if key in cb_meta:
+        return cb_meta[key]
+    mod = VQDecoderProj(int(proj["vq_dim"]), int(proj["in_dim"]),
+                        int(proj.get("hidden", 1024))).to(device).float()
+    mod.load_state_dict(proj["dec_state_dict"], strict=True)
+    mod.eval()
+    for q in mod.parameters():
+        q.requires_grad_(False)
+    cb_meta[key] = mod
+    return mod
+
+
 def quantize_with_codebook(tokens, codebook, cb_meta=None, chunk=4096):
     """Quantize decoder-side continuous tokens to codebook indices.
 
-    Supports both direct 1024-d codebook and low-dim VQ bottleneck codebook
-    (cb_meta contains raw_centroids [K,d] and projection dict with enc/dec weights).
+    Supports direct codebook, linear low-dim projection, and nonlinear
+    residual-PCA projection (projection['type'] == 'mlp_res').
     """
     if cb_meta and "projection" in cb_meta and "raw_centroids" in cb_meta:
         proj = cb_meta["projection"]
         dev = tokens.device
-        enc_w = proj["enc_weight"].to(device=dev, dtype=torch.float32)
-        enc_b = proj["enc_bias"].to(device=dev, dtype=torch.float32)
         raw = cb_meta["raw_centroids"].to(device=dev, dtype=torch.float32)
         with torch.no_grad():
-            z = torch.nn.functional.linear(tokens.float(), enc_w, enc_b)
+            if proj.get("type") == "mlp_res":
+                enc = _get_runtime_proj(cb_meta, proj, dev, enc=True)
+                z = enc(tokens.float())
+            else:
+                enc_w = proj["enc_weight"].to(device=dev, dtype=torch.float32)
+                enc_b = proj["enc_bias"].to(device=dev, dtype=torch.float32)
+                z = torch.nn.functional.linear(tokens.float(), enc_w, enc_b)
             return quantize_tokens(z, raw, chunk=chunk)
     return quantize_tokens(tokens, codebook, chunk=chunk)
 
 
-def project_codebook_entries(codebook, cb_meta=None):
+def project_codebook_entries(codebook, cb_meta=None, device=None):
     """Return decoder-width [K,1024] entries (Q(E) for low-dim bottleneck)."""
     if cb_meta and "projection" in cb_meta and "raw_centroids" in cb_meta:
         proj = cb_meta["projection"]
-        raw = cb_meta["raw_centroids"].to(dtype=torch.float32)
-        q = torch.nn.functional.linear(
+        dev = device if device is not None else codebook.device
+        raw = cb_meta["raw_centroids"].to(device=dev, dtype=torch.float32)
+        if proj.get("type") == "mlp_res":
+            dec = _get_runtime_proj(cb_meta, proj, dev, enc=False)
+            with torch.no_grad():
+                return dec(raw)
+        return torch.nn.functional.linear(
             raw, proj["dec_weight"].float(), proj["dec_bias"].float())
-        return q
     return codebook
 
 

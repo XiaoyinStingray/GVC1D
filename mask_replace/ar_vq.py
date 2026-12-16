@@ -42,7 +42,7 @@ from mask_replace.finetune_big import (
     MaskAdapter, collect_files, build_items_from_files, cast_item_for_decoder,
 )
 from mask_replace.ar_model import (
-    load_codebook, quantize_tokens, fit_kmeans,
+    load_codebook, quantize_tokens, fit_kmeans, VQEncoderProj, VQDecoderProj,
 )
 from mask_replace.ar_train import build_adapter_codebooks
 
@@ -238,6 +238,7 @@ def main():
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--vq_dim", type=int, default=256)
+    p.add_argument("--proj_hidden", type=int, default=1024)
     p.add_argument("--lr_decoder", type=float, default=1e-5)
     p.add_argument("--lr_adapter", type=float, default=5e-5)
     p.add_argument("--lr_proj", type=float, default=5e-5)
@@ -340,16 +341,16 @@ def main():
         enc_b = -(V.T @ mu.squeeze(0))
         dec_w = V.contiguous()  # [width, d]
         dec_b = mu.squeeze(0).clone()
-        proj_enc = nn.Linear(width, vq_dim, bias=True).to(args.device).float()
-        proj_dec = nn.Linear(vq_dim, width, bias=True).to(args.device).float()
+        proj_enc = VQEncoderProj(width, vq_dim, args.proj_hidden).to(args.device).float()
+        proj_dec = VQDecoderProj(vq_dim, width, args.proj_hidden).to(args.device).float()
         with torch.no_grad():
-            proj_enc.weight.copy_(enc_w)
-            proj_enc.bias.copy_(enc_b)
-            proj_dec.weight.copy_(dec_w)
-            proj_dec.bias.copy_(dec_b)
-        # Learned projection P/Q initialized from PCA; adapter frozen by default
-        # so the target token manifold is stable while P/Q learn a codebook-friendly
-        # bottleneck (standard VQ-VAE encoder-projection setup).
+            proj_enc.base.weight.copy_(enc_w)
+            proj_enc.base.bias.copy_(enc_b)
+            proj_dec.base.weight.copy_(dec_w)
+            proj_dec.base.bias.copy_(dec_b)
+        # Learned PCA-initialized residual MLP projections; adapter frozen by default
+        # so the target token manifold is stable while nonlinear P/Q learn a
+        # codebook-friendly bottleneck (standard VQ-VAE encoder-projection setup).
         proj_enc.requires_grad_(True)
         proj_dec.requires_grad_(True)
         with torch.no_grad():
@@ -402,11 +403,12 @@ def main():
 
         def proj_meta():
             return dict(
-                type="linear", in_dim=int(width), vq_dim=int(vq_dim),
-                enc_weight=proj_enc.weight.detach().cpu().float(),
-                enc_bias=proj_enc.bias.detach().cpu().float(),
-                dec_weight=proj_dec.weight.detach().cpu().float(),
-                dec_bias=proj_dec.bias.detach().cpu().float(),
+                type="mlp_res", in_dim=int(width), vq_dim=int(vq_dim),
+                hidden=int(args.proj_hidden),
+                enc_state_dict={k: v.detach().cpu().float()
+                                for k, v in proj_enc.state_dict().items()},
+                dec_state_dict={k: v.detach().cpu().float()
+                                for k, v in proj_dec.state_dict().items()},
             )
 
         def save_vq_ckpt(path, step):
