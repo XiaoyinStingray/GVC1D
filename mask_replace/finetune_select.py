@@ -366,7 +366,7 @@ def main():
     p.add_argument("--train_crop", type=int, default=256)
     p.add_argument("--train_qps", nargs="+", type=int, default=[0, 2, 4, 7])
     # stages
-    p.add_argument("--stage1_steps", type=int, default=20000)
+    p.add_argument("--stage1_steps", type=int, default=30000)
     p.add_argument("--stage2_steps", type=int, default=100000)
     p.add_argument("--stage1_warmup", type=int, default=200)
     p.add_argument("--stage2_warmup", type=int, default=200)
@@ -374,7 +374,7 @@ def main():
     # optimizer
     p.add_argument("--lr_scorer", type=float, default=2e-4)
     p.add_argument("--lr_adapter", type=float, default=2e-4)
-    p.add_argument("--lr_decoder", type=float, default=2e-5)
+    p.add_argument("--lr_decoder", type=float, default=1e-5)
     p.add_argument("--weight_decay", type=float, default=1e-4)
     # scorer
     p.add_argument("--scorer_layers", type=int, default=2)
@@ -384,6 +384,7 @@ def main():
     p.add_argument("--ste_temp", type=float, default=0.1)
     p.add_argument("--noise_base_frac", type=float, default=0.5)
     p.add_argument("--noise_warmup_steps", type=int, default=5000)
+    p.add_argument("--stage1_p_min", type=float, default=0.03)
     p.add_argument("--p_min", type=float, default=0.0)
     p.add_argument("--p_max", type=float, default=1.0)
     p.add_argument("--stage1_p_zero_prob", type=float, default=0.0)
@@ -486,8 +487,11 @@ def main():
         ga_module._HAS_FLASH_ATTN = False
 
         def sample_p(stage):
-            pz = args.stage1_p_zero_prob if stage == 1 else args.p_zero_prob
-            if random.random() < pz:
+            if stage == 1:
+                if random.random() < args.stage1_p_zero_prob:
+                    return 0.0
+                return random.uniform(args.stage1_p_min, args.p_max)
+            if random.random() < args.p_zero_prob:
                 return 0.0
             return random.uniform(args.p_min, args.p_max)
 
