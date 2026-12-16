@@ -528,7 +528,7 @@ def main():
                                          p_frac, noise_mult)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(list(scorer.parameters()), 1.0)
+                gn_s = float(torch.nn.utils.clip_grad_norm_(list(scorer.parameters()), 1.0).item())
                 opt.step()
                 sched.step()
                 lv = float(loss.detach().item())
@@ -536,14 +536,17 @@ def main():
                 if step == 1 or step % args.log_every == 0 or step == args.stage1_steps:
                     recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
                     lr_s = opt.param_groups[0]["lr"]
+                    mem = torch.cuda.max_memory_allocated(args.device) / 1e9
                     log(f"s1 step {step}/{args.stage1_steps} loss={lv:.5f} "
                         f"avg{min(args.log_every, step)}={recent:.5f} p={p_frac:.3f} "
-                        f"noise={noise_mult:.4f} lr_s={lr_s:.2e} "
+                        f"noise={noise_mult:.4f} lr_s={lr_s:.2e} grad_s={gn_s:.3f} "
                         f"score_std={stats.get('score_std', 0):.4f} "
-                        f"sel_frac={stats.get('sel_frac', 0):.3f} elapsed={time.time()-t0:.1f}s")
+                        f"sel_frac={stats.get('sel_frac', 0):.3f} "
+                        f"mem={mem:.2f}G elapsed={time.time()-t0:.1f}s")
                     rec.add(probe="stage1_step", step=step, loss=lv, loss_avg=recent,
                             p_frac=float(p_frac), noise_mult=float(noise_mult),
-                            lr_scorer=float(lr_s), elapsed_s=time.time() - t0, **stats)
+                            lr_scorer=float(lr_s), grad_scorer=gn_s,
+                            mem_gb=mem, elapsed_s=time.time() - t0, **stats)
             s1_path = out_root / "finetune" / f"{args.tag}_stage1_step{args.stage1_steps}.pt"
             torch.save(dict(
                 step=args.stage1_steps,
@@ -584,6 +587,17 @@ def main():
                                          p_frac, 0.0)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
+
+                def _grad_norm(params):
+                    total = 0.0
+                    for q in params:
+                        if q.grad is not None:
+                            total += float(q.grad.detach().float().pow(2).sum().item())
+                    return math.sqrt(total)
+
+                gn_d = _grad_norm(decoder.parameters())
+                gn_a = _grad_norm(adapter.parameters())
+                gn_s = _grad_norm(scorer.parameters())
                 torch.nn.utils.clip_grad_norm_(
                     list(decoder.parameters()) + list(adapter.parameters()) +
                     list(scorer.parameters()), 1.0)
@@ -595,14 +609,19 @@ def main():
                     recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
                     lr_d = opt.param_groups[0]["lr"]
                     lr_sc = opt.param_groups[2]["lr"]
+                    mem = torch.cuda.max_memory_allocated(args.device) / 1e9
                     log(f"s2 step {step}/{args.stage2_steps} loss={lv:.5f} "
                         f"avg{min(args.log_every, step)}={recent:.5f} p={p_frac:.3f} "
-                        f"lr_d={lr_d:.2e} lr_s={lr_sc:.2e} "
+                        f"lr_d={lr_d:.2e} lr_s={lr_sc:.2e} grad_d={gn_d:.3f} "
+                        f"grad_a={gn_a:.3f} grad_s={gn_s:.3f} "
                         f"score_std={stats.get('score_std', 0):.4f} "
-                        f"sel_frac={stats.get('sel_frac', 0):.3f} elapsed={time.time()-t0:.1f}s")
+                        f"sel_frac={stats.get('sel_frac', 0):.3f} mem={mem:.2f}G "
+                        f"elapsed={time.time()-t0:.1f}s")
                     rec.add(probe="stage2_step", step=step, loss=lv, loss_avg=recent,
                             p_frac=float(p_frac), lr_decoder=float(lr_d),
-                            lr_scorer=float(lr_sc), elapsed_s=time.time() - t0, **stats)
+                            lr_scorer=float(lr_sc), grad_decoder=gn_d,
+                            grad_adapter=gn_a, grad_scorer=gn_s, mem_gb=mem,
+                            elapsed_s=time.time() - t0, **stats)
                 if step in milestones:
                     ckpt_path = out_root / "finetune" / f"{args.tag}_stage2_step{step}.pt"
                     torch.save(dict(
