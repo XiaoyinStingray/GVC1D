@@ -386,7 +386,7 @@ def eval_stage0(args, model, metric, decoder, codebooks, adapter, val_items,
             # labels per item
             labels_list = []
             for i in range(len(items)):
-                raw = raw_tokens[i].to(device=device, dtype=torch.float32).unsqueeze(0)
+                raw = raw_tokens[i].to(device=device, dtype=torch.float32)
                 labels_list.append(quantize_tokens(raw, cb).to(dtype=torch.long))
             for i, item in enumerate(items):
                 item_dec = cast_item_for_decoder(item, dec_dtype, device)
