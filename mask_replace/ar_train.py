@@ -70,7 +70,10 @@ def attach_ar_labels(items, model, codebook, device, role, adapter=None, batch_s
             off = 0
             for it, enc in zip(batch, encs):
                 n = enc.shape[0]
-                it["ar_labels"] = labels[off:off + n].detach().cpu().long()
+                if n == 1:
+                    it["ar_labels"] = labels[off].detach().cpu().long()
+                else:
+                    it["ar_labels"] = labels[off:off + n].detach().cpu().long()
                 off += n
         else:
             targets = torch.stack([it["target"] for it in batch], dim=0).to(
