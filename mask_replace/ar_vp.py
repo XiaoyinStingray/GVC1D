@@ -41,7 +41,7 @@ from mask_replace.finetune_big import (
     MaskAdapter, collect_files, build_items_from_files, cast_item_for_decoder,
 )
 from mask_replace.ar_model import (
-    VQEncoderProj, VQDecoderProj, quantize_tokens,
+    VQEncoderProj, VQDecoderProj, quantize_tokens, fit_kmeans,
 )
 from mask_replace.third_party.vp_vae.vp import VectorPerturbation
 from mask_replace.ar_cache import load_or_build_items
@@ -88,6 +88,36 @@ def sample_progressive_mask(args, n_slots, step):
     return sel.unsqueeze(0), t, k
 
 
+def compile_codebook_fast(vp, args):
+    """Offline k-means codebook from VP samples queue using fast Lloyd kmeans.
+
+    Same algorithm as VP-VAE §3.2.4 (k-means on collected latents), but avoids
+    official SamplesKMeans kmeans++ O(K*|S|) cost at K=16384 by subsampling
+    queue tokens and using fit_kmeans.
+    """
+    t0 = time.time()
+    q = vp.samples_queue.samples
+    m = q.shape[0]
+    g = torch.Generator(device="cpu").manual_seed(args.seed)
+    max_tok = int(getattr(args, "codebook_kmeans_tokens", 262144))
+    if m > max_tok:
+        idx = torch.randperm(m, generator=g)[:max_tok].to(q.device)
+        x = q[idx].float()
+    else:
+        x = q.float()
+    cent, meta = fit_kmeans(
+        x, k=args.codebook_size, iters=int(getattr(args, "codebook_kmeans_iters", 25)),
+        seed=args.seed, device=args.device, log_fn=log)
+    cb = cent.to(device=vp.codebook.device, dtype=vp.codebook.dtype)
+    with torch.no_grad():
+        vp.codebook.copy_(cb)
+        vp.codebook_2.copy_((cb * cb).sum(dim=1)[None, :])
+        vp._compiled = True
+    log(f"fast offline kmeans codebook: K={cb.shape[0]} tokens_used={x.shape[0]} "
+        f"recon_rel={meta.get('recon_rel', -1):.4f} time={time.time()-t0:.1f}s")
+    return meta
+
+
 def eval_vp(args, model, metric, decoder, adapter, proj_enc, proj_dec, vp,
             val_items, rec, probe_name, p_values, max_items=64):
     if not val_items:
@@ -99,9 +129,10 @@ def eval_vp(args, model, metric, decoder, adapter, proj_enc, proj_dec, vp,
     dec_dtype = next(decoder.parameters()).dtype
     items = val_items[:max_items]
     was_training = vp.training
+    compile_codebook_fast(vp, args)
     t_compile = time.time()
-    vp.eval()  # triggers offline k-means codebook compilation if queue changed
-    log(f"{probe_name}: vp.eval codebook compiled in {time.time()-t_compile:.1f}s")
+    vp.eval()
+    log(f"{probe_name}: vp.eval ready in {time.time()-t_compile:.1f}s")
     rows = []
     with torch.no_grad():
         for i, item in enumerate(items):
@@ -233,6 +264,8 @@ def main():
     p.add_argument("--vp_vector_norm", default="none-var")
     p.add_argument("--vp_chunk_size", type=int, default=128)
     p.add_argument("--vp_update_prob", type=float, default=1.0)
+    p.add_argument("--codebook_kmeans_iters", type=int, default=25)
+    p.add_argument("--codebook_kmeans_tokens", type=int, default=262144)
     # training
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--warmup_steps", type=int, default=200)
@@ -525,6 +558,7 @@ def main():
                     proj_dec.train()
                     vp.train()
                 else:
+                    compile_codebook_fast(vp, args)
                     vp.eval()
                     vp.train()
                 cb_path = (out_root / "ar" /
