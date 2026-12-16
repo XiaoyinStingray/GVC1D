@@ -48,6 +48,7 @@ from mask_replace.ar_model import (
     entropy_from_logits, bits_from_logits, CodebookSetPredictor,
     build_predictor_inputs, rollout_set_by_set, _select_topk_per_row,
 )
+from mask_replace.ar_cache import load_or_build_items
 
 
 def attach_ar_labels(items, model, codebook, device, role, adapter=None, batch_size=16,
@@ -555,6 +556,7 @@ def main():
     p.add_argument("--eval_frames", nargs="+", default=["1-4"])
     p.add_argument("--eval_qps", nargs="+", type=int, default=[0, 7])
     p.add_argument("--skip_test_eval", type=int, default=1)
+    p.add_argument("--use_cache", type=int, default=1)
     args = p.parse_args()
 
     args.eval_clips = parse_int_list(args.eval_clips)
@@ -593,13 +595,15 @@ def main():
         train_files, val_files = collect_files(args)
         if args.stage0_only:
             train_items = []
-            val_items = (build_items_from_files(args, val_files, model, dlf, metric,
-                                                args.device, "val", rec) if val_files else [])
+            val_items = (load_or_build_items(args, val_files, "val", model, dlf,
+                                             metric, rec, build_items_from_files)
+                         if val_files else [])
         else:
-            train_items = build_items_from_files(args, train_files, model, dlf, metric,
-                                                 args.device, "train", rec)
-            val_items = (build_items_from_files(args, val_files, model, dlf, metric,
-                                                args.device, "val", rec) if val_files else [])
+            train_items = load_or_build_items(args, train_files, "train", model, dlf,
+                                              metric, rec, build_items_from_files)
+            val_items = (load_or_build_items(args, val_files, "val", model, dlf,
+                                             metric, rec, build_items_from_files)
+                         if val_files else [])
         log("freeing DLF from GPU")
         dlf = dlf.to("cpu")
         del dlf

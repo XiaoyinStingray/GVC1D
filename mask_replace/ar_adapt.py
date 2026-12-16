@@ -40,6 +40,7 @@ from mask_replace.ar_model import (
     load_codebook, quantize_tokens, VQEncoderProj, VQDecoderProj,
 )
 from mask_replace.ar_vp import sample_progressive_mask
+from mask_replace.ar_cache import load_or_build_items
 
 
 def eval_adapt(args, model, metric, decoder, adapter, proj_enc, proj_dec,
@@ -180,6 +181,7 @@ def main():
                    default=[0.0, 0.0625, 0.125, 0.25, 0.5, 1.0])
     p.add_argument("--val_eval_items", type=int, default=64)
     p.add_argument("--eval_at_milestones", type=int, default=1)
+    p.add_argument("--use_cache", type=int, default=1)
     args = p.parse_args()
 
     if not torch.cuda.is_available():
@@ -230,10 +232,11 @@ def main():
     all_eval_rows = []
     try:
         train_files, val_files = collect_files(args)
-        train_items = build_items_from_files(args, train_files, model, dlf, metric,
-                                             args.device, "train", rec)
-        val_items = (build_items_from_files(args, val_files, model, dlf, metric,
-                                            args.device, "val", rec) if val_files else [])
+        train_items = load_or_build_items(args, train_files, "train", model, dlf,
+                                          metric, rec, build_items_from_files)
+        val_items = (load_or_build_items(args, val_files, "val", model, dlf,
+                                         metric, rec, build_items_from_files)
+                     if val_files else [])
         log("freeing DLF from GPU")
         dlf = dlf.to("cpu")
         del dlf
