@@ -467,13 +467,15 @@ def main():
             # straight-through in low-d VQ space; decoder sees Q(q_z) exactly
             q_z_st = z_e + (q_z - z_e).detach()
             q_dec = proj_dec(q_z_st)  # [N,256,1024]
-            codebook_loss = ((q_z - z_e.detach()) ** 2).mean()
-            commit_loss = ((z_e - q_z.detach()) ** 2).mean()
+            codebook_mse = ((q_z - z_e.detach()) ** 2).mean()
+            commit_mse = ((z_e - q_z.detach()) ** 2).mean()
             tok_mse = float(((x_tok.detach() - q_dec.detach()) ** 2).mean().item())
             xt_flat = x_tok.detach().reshape(-1, x_tok.shape[-1])
             tok_var = float(xt_flat.var(dim=0).mean().item()) + 1e-12
             zt_flat = z_e.detach().reshape(-1, z_e.shape[-1])
             z_var = float(zt_flat.var(dim=0).mean().item()) + 1e-12
+            codebook_rel = float(codebook_mse.detach()) / z_var
+            commit_loss = commit_mse / z_var
 
             sel_cpu, t_set, k_rep = sample_progressive_mask(args, n_slots, step)
             sel = sel_cpu.to(args.device).unsqueeze(-1)
@@ -525,9 +527,8 @@ def main():
                 mem = torch.cuda.max_memory_allocated(args.device) / 1e9
                 log(f"vq step {step}/{args.steps} loss={lv:.4f} "
                     f"avg{min(args.log_every, step)}={recent:.4f} "
-                    f"rec={float(rec_loss.detach()):.4f} mse={float(codebook_loss.detach()):.4f} "
+                    f"rec={float(rec_loss.detach()):.4f} zmse={codebook_rel:.4f} "
                     f"cm={float(commit_loss.detach()):.4f} tok_rel={tok_mse/tok_var:.4f} "
-                    f"z_rel={float(codebook_loss.detach())/z_var:.4f} "
                     f"act={active}/{codebook.shape[0]} ppl={ppl:.0f} rev={revived} "
                     f"set={t_set}/{args.vq_set_steps} frac={k_rep/n_slots:.3f} "
                     f"lr_d={opt.param_groups[0]['lr']:.2e} "
@@ -535,10 +536,10 @@ def main():
                     f"elapsed={time.time()-t0:.1f}s")
                 rec.add(probe="vq_train_step", step=step, loss=lv, loss_avg=recent,
                         rec_loss=float(rec_loss.detach()),
-                        codebook_mse=float(codebook_loss.detach()),
+                        codebook_mse=float(codebook_mse.detach()),
+                        codebook_rel=codebook_rel,
                         commit_loss=float(commit_loss.detach()),
                         tok_rel=tok_mse / tok_var,
-                        z_rel=float(codebook_loss.detach()) / z_var,
                         active_codes=active, perplexity=ppl, revived=revived,
                         total_revived=total_revived,
                         set_step=int(t_set), replaced_frac=k_rep / n_slots,
