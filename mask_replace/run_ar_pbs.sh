@@ -23,7 +23,6 @@ cd "$REPO"
   --vq_dim "${ARQ_VQ_DIM:-256}" \
   --lr_decoder "${ARQ_LR_DECODER:-1e-5}" \
   --lr_adapter "${ARQ_LR_ADAPTER:-5e-5}" \
-  --lr_proj "${ARQ_LR_PROJ:-2e-4}" \
   --codebook_size "${ARQ_CODEBOOK_SIZE:-4096}" \
   --codebook_train_items "${ARQ_CB_TRAIN_ITEMS:-1024}" \
   --codebook_max_tokens "${ARQ_CB_MAX_TOKENS:-262144}" \
@@ -32,8 +31,9 @@ cd "$REPO"
   --vq_p0_prob "${ARQ_P0:-0.15}" --vq_p1_prob "${ARQ_P1:-0.25}" \
   --vq_codebook_weight "${ARQ_CB_W:-0.0}" --vq_commit_weight "${ARQ_CM_W:-0.25}" \
   --ema_decay "${ARQ_EMA_DECAY:-0.9}" \
-  --dead_revive_interval "${ARQ_DEAD_INTERVAL:-200}" \
-  --dead_window_steps "${ARQ_DEAD_WINDOW:-1000}" \
+  --dead_revive_interval "${ARQ_DEAD_INTERVAL:-500}" \
+  --dead_window_steps "${ARQ_DEAD_WINDOW:-2000}" \
+  --dead_max_revive "${ARQ_DEAD_MAX:-64}" \
   --log_every "${ARQ_LOG_EVERY:-100}" \
   --eval_p 0 0.0625 0.125 0.25 0.5 1.0 \
   --val_eval_items "${ARQ_VAL_EVAL_ITEMS:-64}" \

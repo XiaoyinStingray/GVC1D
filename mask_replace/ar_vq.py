@@ -245,8 +245,9 @@ def main():
     p.add_argument("--vq_codebook_weight", type=float, default=0.0)
     p.add_argument("--vq_commit_weight", type=float, default=0.25)
     p.add_argument("--ema_decay", type=float, default=0.9)
-    p.add_argument("--dead_revive_interval", type=int, default=200)
-    p.add_argument("--dead_window_steps", type=int, default=1000)
+    p.add_argument("--dead_revive_interval", type=int, default=500)
+    p.add_argument("--dead_window_steps", type=int, default=2000)
+    p.add_argument("--dead_max_revive", type=int, default=64)
     p.add_argument("--vq_set_steps", type=int, default=8)
     p.add_argument("--vq_p0_prob", type=float, default=0.15)
     p.add_argument("--vq_p1_prob", type=float, default=0.25)
@@ -344,6 +345,11 @@ def main():
             proj_enc.bias.copy_(enc_b)
             proj_dec.weight.copy_(dec_w)
             proj_dec.bias.copy_(dec_b)
+        # Fixed PCA bottleneck (explained variance already >99% at d=256):
+        # keep P/Q frozen for optimization stability; train adapter/codebook/decoder.
+        proj_enc.requires_grad_(False)
+        proj_dec.requires_grad_(False)
+        with torch.no_grad():
             Z = proj_enc(X)
             codebook_init, cb_meta = fit_kmeans(
                 Z, k=args.codebook_size, iters=args.codebook_kmeans_iters,
@@ -364,8 +370,6 @@ def main():
         opt = torch.optim.AdamW([
             {"params": decoder.parameters(), "lr": args.lr_decoder},
             {"params": adapter.parameters(), "lr": args.lr_adapter},
-            {"params": proj_enc.parameters(), "lr": args.lr_proj},
-            {"params": proj_dec.parameters(), "lr": args.lr_proj},
         ], weight_decay=args.weight_decay)
 
         def lr_lambda(step):
@@ -381,7 +385,8 @@ def main():
             f"N_train={len(train_items)} N_val={len(val_items)} K={codebook.shape[0]} d={vq_dim} "
             f"set_steps={args.vq_set_steps} p0={args.vq_p0_prob} p1={args.vq_p1_prob} "
             f"ema_decay={args.ema_decay} dead_window={args.dead_window_steps} "
-            f"commit_w={args.vq_commit_weight}")
+            f"dead_interval={args.dead_revive_interval} dead_max={args.dead_max_revive} "
+            f"commit_w={args.vq_commit_weight} frozen_pca=True")
 
         def proj_meta():
             return dict(
@@ -447,17 +452,23 @@ def main():
                         + (1.0 - args.ema_decay) * means)
                     ema_last_used[used] = step
                 revived = 0
+                n_dead_all = 0
                 if (args.dead_revive_interval > 0 and
                         step % args.dead_revive_interval == 0):
                     dead = (step - ema_last_used) >= args.dead_window_steps
-                    n_dead = int(dead.sum().item())
-                    if n_dead > 0:
-                        ridx = torch.randint(0, xf.shape[0], (n_dead,),
+                    dead_idx = dead.nonzero(as_tuple=False).reshape(-1)
+                    n_dead_all = int(dead_idx.numel())
+                    if n_dead_all > 0 and args.dead_max_revive > 0:
+                        # revive at most dead_max_revive oldest dead entries per interval
+                        order = torch.argsort(ema_last_used[dead_idx])
+                        chosen = dead_idx[order[:min(n_dead_all, args.dead_max_revive)]]
+                        n_rev = int(chosen.numel())
+                        ridx = torch.randint(0, xf.shape[0], (n_rev,),
                                              device=xf.device)
-                        codebook.data[dead] = xf[ridx].clone()
-                        ema_last_used[dead] = step
-                        revived = n_dead
-                        total_revived += n_dead
+                        codebook.data[chosen] = xf[ridx].clone()
+                        ema_last_used[chosen] = step
+                        revived = n_rev
+                        total_revived += n_rev
                 q_z = codebook[idx]
                 # per-step utilization stats
                 c_nz = counts[counts > 0]
@@ -514,10 +525,8 @@ def main():
 
             gn_d = _gn(decoder.parameters())
             gn_a = _gn(adapter.parameters())
-            gn_p = _gn(list(proj_enc.parameters()) + list(proj_dec.parameters()))
             torch.nn.utils.clip_grad_norm_(
-                list(decoder.parameters()) + list(adapter.parameters()) +
-                list(proj_enc.parameters()) + list(proj_dec.parameters()), 1.0)
+                list(decoder.parameters()) + list(adapter.parameters()), 1.0)
             opt.step()
             sched.step()
             lv = float(loss.detach().item())
@@ -529,10 +538,11 @@ def main():
                     f"avg{min(args.log_every, step)}={recent:.4f} "
                     f"rec={float(rec_loss.detach()):.4f} zmse={codebook_rel:.4f} "
                     f"cm={float(commit_loss.detach()):.4f} tok_rel={tok_mse/tok_var:.4f} "
-                    f"act={active}/{codebook.shape[0]} ppl={ppl:.0f} rev={revived} "
+                    f"act={active}/{codebook.shape[0]} ppl={ppl:.0f} "
+                    f"rev={revived}/{n_dead_all} "
                     f"set={t_set}/{args.vq_set_steps} frac={k_rep/n_slots:.3f} "
                     f"lr_d={opt.param_groups[0]['lr']:.2e} "
-                    f"gd={gn_d:.2f} ga={gn_a:.3f} gp={gn_p:.2f} mem={mem:.2f}G "
+                    f"gd={gn_d:.2f} ga={gn_a:.3f} mem={mem:.2f}G "
                     f"elapsed={time.time()-t0:.1f}s")
                 rec.add(probe="vq_train_step", step=step, loss=lv, loss_avg=recent,
                         rec_loss=float(rec_loss.detach()),
@@ -541,10 +551,10 @@ def main():
                         commit_loss=float(commit_loss.detach()),
                         tok_rel=tok_mse / tok_var,
                         active_codes=active, perplexity=ppl, revived=revived,
-                        total_revived=total_revived,
+                        dead_total=n_dead_all, total_revived=total_revived,
                         set_step=int(t_set), replaced_frac=k_rep / n_slots,
                         lr_decoder=opt.param_groups[0]["lr"],
-                        grad_decoder=gn_d, grad_adapter=gn_a, grad_proj=gn_p,
+                        grad_decoder=gn_d, grad_adapter=gn_a,
                         mem_gb=mem, elapsed_s=time.time() - t0)
             if step in milestones:
                 ckpt_path = out_root / "ar" / f"vq_{args.tag}_step{step}.pt"
