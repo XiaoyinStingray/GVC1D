@@ -41,11 +41,12 @@ from mask_replace.run import (
 from mask_replace.finetune import load_dlf, build_test_cache
 from mask_replace.finetune_big import (
     collect_files, build_items_from_files, make_cache_from_items,
-    cast_item_for_decoder,
+    cast_item_for_decoder, MaskAdapter,
 )
 from mask_replace.ar_model import (
     load_codebook, quantize_tokens, entropy_from_logits, bits_from_logits,
     CodebookSetPredictor, build_predictor_inputs, rollout_set_by_set,
+    _select_topk_per_row,
 )
 
 
@@ -250,6 +251,142 @@ def eval_set_by_set(args, model, metric, decoder, codebook, predictor, items, re
     return rows
 
 
+def eval_stage0(args, model, metric, decoder, codebooks, adapter, val_items,
+                rec, eval_p, max_items=64):
+    """Stage-0 quantization ceiling: fixed decoder, random replacement with
+    quantized target tokens for each codebook, plus continuous adapter baseline."""
+    if not val_items:
+        return []
+    device = args.device
+    grid = decoder.grid_size
+    n_slots = grid * grid
+    pos = decoder.positional_embedding[1:1 + n_slots].detach().float()
+    dec_dtype = next(decoder.parameters()).dtype
+    items = val_items[:max_items]
+    # raw decoder-native target tokens (CPU float16 to save RAM)
+    raw_tokens = []
+    with torch.no_grad():
+        for s in range(0, len(items), 16):
+            batch = items[s:s + 16]
+            targets = torch.stack([it["target"] for it in batch], dim=0).to(
+                device=device, dtype=torch.float32)
+            feat = decoder.cond_patch_embed(targets)
+            b, width, gh, gw = feat.shape
+            toks = feat.reshape(b, width, gh * gw).permute(0, 2, 1).contiguous()
+            for j in range(b):
+                raw_tokens.append(toks[j].detach().to(dtype=torch.float16, device="cpu"))
+    rows = []
+    with torch.no_grad():
+        # base p=0 once
+        for i, item in enumerate(items):
+            item_dec = cast_item_for_decoder(item, dec_dtype, device)
+            pred, _ = decoder(
+                item_dec["z"], item_dec["cond"], fa_idx=item_dec["fa_idx"],
+                long_term_feature=item_dec.get("long_term_feature", None),
+                stack_shape=item_dec["stack_shape"],
+            )
+            m = compute_metrics(metric, item["target"], pred)
+            row = dict(probe="stage0_eval", codebook="base", select_mode="base",
+                       item=i, p=0.0, lpips=m["lpips"], dists=m["dists"],
+                       psnr=m["psnr"], msssim=m["msssim"])
+            base = item.get("baseline_metrics", None)
+            if base is not None:
+                row.update(lpips_before=base["lpips"], dists_before=base["dists"],
+                           psnr_before=base["psnr"], msssim_before=base["msssim"])
+            rec.add(**row)
+            rows.append(row)
+        for cb_name, cb, cb_meta in codebooks:
+            # labels per item
+            labels_list = []
+            for i in range(len(items)):
+                raw = raw_tokens[i].to(device=device, dtype=torch.float32).unsqueeze(0)
+                labels_list.append(quantize_tokens(raw, cb).to(dtype=torch.long))
+            for i, item in enumerate(items):
+                item_dec = cast_item_for_decoder(item, dec_dtype, device)
+                labels = labels_list[i]
+                repl = (cb[labels] + pos.unsqueeze(0)).to(dtype=dec_dtype)
+                for pval in eval_p:
+                    if pval <= 0.0:
+                        continue
+                    sel = make_selection(1, grid, pval, seed=args.seed + 1000 + i).to(device)
+
+                    def tf(mask_in, sel=sel, repl=repl):
+                        return torch.where(sel.unsqueeze(-1),
+                                           repl.to(dtype=mask_in.dtype), mask_in)
+
+                    pred, _ = decode_with_mask_transform(model, item_dec, device, tf)
+                    m = compute_metrics(metric, item["target"], pred)
+                    row = dict(probe="stage0_eval", codebook=cb_name, select_mode="random",
+                               item=i, p=float(pval), lpips=m["lpips"], dists=m["dists"],
+                               psnr=m["psnr"], msssim=m["msssim"],
+                               cb_recon_rel=float(cb_meta.get("recon_rel", -1)))
+                    base = item.get("baseline_metrics", None)
+                    if base is not None:
+                        row.update(lpips_before=base["lpips"], dists_before=base["dists"],
+                                   psnr_before=base["psnr"], msssim_before=base["msssim"])
+                    rec.add(**row)
+                    rows.append(row)
+            log(f"stage0 codebook={cb_name} done")
+        if adapter is not None:
+            for i, item in enumerate(items):
+                item_dec = cast_item_for_decoder(item, dec_dtype, device)
+                enc = item["enc_tokens"].to(device=device, dtype=torch.float32)
+                content = (adapter(enc) + pos.unsqueeze(0)).to(dtype=dec_dtype)
+                for pval in eval_p:
+                    if pval <= 0.0:
+                        continue
+                    sel = make_selection(1, grid, pval, seed=args.seed + 1000 + i).to(device)
+
+                    def tf(mask_in, sel=sel, content=content):
+                        return torch.where(sel.unsqueeze(-1),
+                                           content.to(dtype=mask_in.dtype), mask_in)
+
+                    pred, _ = decode_with_mask_transform(model, item_dec, device, tf)
+                    m = compute_metrics(metric, item["target"], pred)
+                    row = dict(probe="stage0_eval", codebook="adapter_continuous",
+                               select_mode="random", item=i, p=float(pval),
+                               lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
+                               msssim=m["msssim"])
+                    base = item.get("baseline_metrics", None)
+                    if base is not None:
+                        row.update(lpips_before=base["lpips"], dists_before=base["dists"],
+                                   psnr_before=base["psnr"], msssim_before=base["msssim"])
+                    rec.add(**row)
+                    rows.append(row)
+            log("stage0 adapter_continuous done")
+    # summary logs
+    names = sorted(set(r["codebook"] for r in rows))
+    for name in names:
+        for pval in [0.0] + [float(v) for v in eval_p if v > 0]:
+            sub = [r for r in rows if r["codebook"] == name and r["p"] == pval]
+            if sub:
+                log(f"stage0 cb={name} p={pval:.4f} n={len(sub)} "
+                    f"lpips={np.mean([r['lpips'] for r in sub]):.5f} "
+                    f"dists={np.mean([r['dists'] for r in sub]):.5f}")
+    return rows
+
+
+def eval_all_at_milestone(args, model, metric, decoder, codebook, predictor,
+                          val_items, rec, step_tag, all_eval_rows, all_set_rows):
+    if not val_items:
+        return
+    eval_predictor_stats(args, model, decoder, codebook, predictor,
+                         val_items, rec, f"val_stats_{step_tag}",
+                         max_items=args.val_stats_items)
+    rows = eval_quantized_replacement(
+        args, model, metric, decoder, codebook, predictor, val_items,
+        rec, f"val_quant_{step_tag}", args.eval_modes,
+        args.eval_p, max_items=args.val_eval_items)
+    all_eval_rows.extend(rows)
+    if args.eval_set_steps > 0:
+        set_rows = eval_set_by_set(
+            args, model, metric, decoder, codebook, predictor, val_items,
+            rec, f"val_set_{step_tag}", args.eval_set_steps,
+            args.eval_set_k, max_items=args.eval_set_items)
+        all_set_rows.extend(set_rows)
+    predictor.train()
+
+
 def aggregate_rows(rows):
     out = []
     keys = sorted(set((r["probe"], r["select_mode"], r["item"], r["p"]) for r in rows))
@@ -281,10 +418,20 @@ def main():
     p.add_argument("--train_frames", type=int, default=4)
     p.add_argument("--train_crop", type=int, default=256)
     p.add_argument("--train_qps", nargs="+", type=int, default=[0, 2, 4, 7])
-    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--predictor_ckpt", default="")
+    p.add_argument("--steps", type=int, default=50000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--weight_decay", type=float, default=1e-4)
+    p.add_argument("--stage0_eval", type=int, default=0)
+    p.add_argument("--stage0_only", type=int, default=0)
+    p.add_argument("--stage0_codebooks", nargs="*", default=[])
+    p.add_argument("--stage2_steps", type=int, default=0)
+    p.add_argument("--stage2_warmup_steps", type=int, default=200)
+    p.add_argument("--stage2_set_steps", type=int, default=8)
+    p.add_argument("--stage2_k_min", type=int, default=0)
+    p.add_argument("--stage2_k_max", type=int, default=-1)
+    p.add_argument("--stage2_min_tf_prob", type=float, default=0.5)
     p.add_argument("--reveal_min", type=float, default=0.0)
     p.add_argument("--reveal_max", type=float, default=0.9)
     p.add_argument("--self_layers", type=int, default=2)
@@ -345,14 +492,20 @@ def main():
     log("GVC1D + metric + DLF loaded")
 
     rec = Recorder(out_root, "ar_predictor", args.tag)
+    all_stage0_rows = []
     all_eval_rows = []
     all_set_rows = []
     try:
         train_files, val_files = collect_files(args)
-        train_items = build_items_from_files(args, train_files, model, dlf, metric,
-                                             args.device, "train", rec)
-        val_items = (build_items_from_files(args, val_files, model, dlf, metric,
-                                            args.device, "val", rec) if val_files else [])
+        if args.stage0_only:
+            train_items = []
+            val_items = (build_items_from_files(args, val_files, model, dlf, metric,
+                                                args.device, "val", rec) if val_files else [])
+        else:
+            train_items = build_items_from_files(args, train_files, model, dlf, metric,
+                                                 args.device, "train", rec)
+            val_items = (build_items_from_files(args, val_files, model, dlf, metric,
+                                                args.device, "val", rec) if val_files else [])
         log("freeing DLF from GPU")
         dlf = dlf.to("cpu")
         del dlf
@@ -366,6 +519,49 @@ def main():
         log(f"loaded decoder from {args.init_ckpt} (step={ckpt.get('step', '?')})")
         old_flash = ga_module._HAS_FLASH_ATTN
         ga_module._HAS_FLASH_ATTN = False
+
+        if args.stage0_eval or args.stage0_only:
+            cb_paths = list(args.stage0_codebooks) if args.stage0_codebooks else [args.codebook]
+            cb_specs = []
+            seen = set()
+            for cb_path in cb_paths:
+                pth = Path(cb_path)
+                if not pth.exists():
+                    log(f"WARN stage0 codebook missing: {cb_path}")
+                    continue
+                cb_i, meta_i = load_codebook(str(pth), args.device)
+                name = pth.stem.replace("codebook_", "")
+                if name in seen:
+                    continue
+                seen.add(name)
+                cb_specs.append((name, cb_i, meta_i))
+                log(f"stage0 codebook {name}: K={cb_i.shape[0]} "
+                    f"recon_rel={meta_i.get('recon_rel', meta_i.get('meta', {}).get('recon_rel', -1))}")
+            adapter = None
+            if "adapter_state_dict" in ckpt:
+                ca = ckpt.get("args", {}) if isinstance(ckpt.get("args", {}), dict) else {}
+                adapter = MaskAdapter(
+                    in_dim=768, out_dim=decoder.width,
+                    hidden=int(ca.get("adapter_hidden", 2048)),
+                    grid=decoder.grid_size,
+                    use_conv=bool(ca.get("adapter_conv", 1)),
+                ).to(args.device).float()
+                adapter.load_state_dict(ckpt["adapter_state_dict"], strict=True)
+                adapter.eval()
+                log("stage0 adapter_continuous baseline loaded from init ckpt")
+            all_stage0_rows = eval_stage0(
+                args, model, metric, decoder, cb_specs, adapter, val_items, rec,
+                args.eval_p, max_items=args.val_eval_items)
+            if args.stage0_only:
+                ga_module._HAS_FLASH_ATTN = old_flash
+                sp = out_root / "results" / f"ar_{args.tag}.summary.json"
+                with open(sp, "w", encoding="utf-8") as f:
+                    json.dump(dict(args=vars(args), stage0_rows=all_stage0_rows,
+                                   eval_rows=[], set_rows=[]),
+                              f, indent=2, ensure_ascii=False, default=str)
+                log(f"summary -> {sp}")
+                log("AR STAGE0 ONLY DONE")
+                return
 
         attach_ar_labels(train_items, model, codebook, args.device, "train")
         attach_ar_labels(val_items, model, codebook, args.device, "val")
@@ -381,98 +577,203 @@ def main():
             decoder.positional_embedding[1:1 + decoder.grid_size ** 2],
             decoder.mask_token[0],
         )
+        if args.predictor_ckpt:
+            pck = torch.load(args.predictor_ckpt, map_location="cpu")
+            predictor.load_state_dict(pck["predictor_state_dict"], strict=True)
+            log(f"loaded predictor ckpt {args.predictor_ckpt} "
+                f"(step={pck.get('step', '?')})")
         n_pred = sum(q.numel() for q in predictor.parameters())
         log(f"predictor params={n_pred/1e6:.2f}M K={codebook.shape[0]} "
             f"layers=self{args.self_layers}/cross{args.cross_layers}")
 
-        opt = torch.optim.AdamW(predictor.parameters(), lr=args.lr,
-                                weight_decay=args.weight_decay)
+        def make_lr_lambda(total_steps, warmup_steps):
+            def lr_lambda(step):
+                if step < warmup_steps:
+                    return float(step + 1) / float(max(1, warmup_steps))
+                prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+                return 0.5 * (1.0 + math.cos(math.pi * min(max(prog, 0.0), 1.0)))
+            return lr_lambda
 
-        def lr_lambda(step):
-            if step < args.warmup_steps:
-                return float(step + 1) / float(max(1, args.warmup_steps))
-            prog = float(step - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
-            return 0.5 * (1.0 + math.cos(math.pi * min(max(prog, 0.0), 1.0)))
-
-        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-        milestones = sorted(set([max(1, args.steps // 4), max(1, args.steps // 2), args.steps]))
-        log(f"train start steps={args.steps} milestones={milestones} "
-            f"N_train={len(train_items)} N_val={len(val_items)}")
-        loss_hist = []
-        t0 = time.time()
-        for step in range(1, args.steps + 1):
-            it = random.choice(train_items)
-            labels = it["ar_labels"].unsqueeze(0).to(args.device)
-            n_slots = labels.shape[1]
-            p_rev = random.uniform(args.reveal_min, args.reveal_max)
-            k_rev = int(round(p_rev * n_slots))
-            k_rev = max(0, min(n_slots - 1, k_rev))
-            g = torch.Generator(device="cpu").manual_seed(args.seed * 100000 + step)
-            rev = torch.zeros(n_slots, dtype=torch.bool)
-            if k_rev > 0:
-                rev[torch.randperm(n_slots, generator=g)[:k_rev]] = True
-            rev = rev.unsqueeze(0).to(args.device)
-            with torch.no_grad():
-                latent, cond_x = build_predictor_inputs(decoder, it, args.device)
-            logits = predictor(latent, cond_x, codebook, labels=labels, revealed_mask=rev)
-            masked = ~rev
-            loss = F.cross_entropy(logits[masked], labels[masked])
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = float(torch.nn.utils.clip_grad_norm_(predictor.parameters(), 1.0).item())
-            opt.step()
-            sched.step()
-            lv = float(loss.detach().item())
-            loss_hist.append(lv)
-            if step == 1 or step % args.log_every == 0 or step == args.steps or step in milestones:
-                recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
+        # ---------------- Stage 1: masked single-step prediction ----------------
+        if args.steps > 0:
+            predictor.train()
+            opt = torch.optim.AdamW(predictor.parameters(), lr=args.lr,
+                                    weight_decay=args.weight_decay)
+            sched = torch.optim.lr_scheduler.LambdaLR(
+                opt, make_lr_lambda(args.steps, args.warmup_steps))
+            milestones = sorted(set([max(1, args.steps // 4), max(1, args.steps // 2), args.steps]))
+            log(f"stage1 start steps={args.steps} milestones={milestones} "
+                f"N_train={len(train_items)} N_val={len(val_items)} "
+                f"reveal=[{args.reveal_min},{args.reveal_max}]")
+            loss_hist = []
+            t0 = time.time()
+            for step in range(1, args.steps + 1):
+                it = random.choice(train_items)
+                labels = it["ar_labels"].unsqueeze(0).to(args.device)
+                n_slots = labels.shape[1]
+                p_rev = random.uniform(args.reveal_min, args.reveal_max)
+                k_rev = int(round(p_rev * n_slots))
+                k_rev = max(0, min(n_slots - 1, k_rev))
+                g = torch.Generator(device="cpu").manual_seed(args.seed * 100000 + step)
+                rev = torch.zeros(n_slots, dtype=torch.bool)
+                if k_rev > 0:
+                    rev[torch.randperm(n_slots, generator=g)[:k_rev]] = True
+                rev = rev.unsqueeze(0).to(args.device)
                 with torch.no_grad():
-                    acc = (logits[masked].argmax(dim=-1) == labels[masked]).float().mean().item()
-                    ent = entropy_from_logits(logits[masked]).mean().item()
-                mem = torch.cuda.max_memory_allocated(args.device) / 1e9
-                log(f"ar step {step}/{args.steps} ce={lv:.4f} avg{min(args.log_every, step)}={recent:.4f} "
-                    f"bits/tok={lv/math.log(2):.3f} acc={acc:.3f} ent={ent:.3f} "
-                    f"reveal={k_rev/n_slots:.2f} lr={opt.param_groups[0]['lr']:.2e} "
-                    f"grad={gn:.3f} mem={mem:.2f}G elapsed={time.time()-t0:.1f}s")
-                rec.add(probe="train_step", step=step, ce=lv, ce_avg=recent,
-                        bits_per_token=lv / math.log(2.0), acc=acc, entropy=ent,
-                        reveal_frac=k_rev / n_slots, lr=opt.param_groups[0]["lr"],
-                        grad_norm=gn, mem_gb=mem, elapsed_s=time.time() - t0)
-            if step in milestones:
-                ckpt_path = out_root / "ar" / f"predictor_{args.tag}_step{step}.pt"
-                torch.save(dict(step=step,
-                                predictor_state_dict={k: v.detach().cpu()
-                                                      for k, v in predictor.state_dict().items()},
-                                args=vars(args), codebook=args.codebook), ckpt_path)
-                log(f"milestone ckpt saved {ckpt_path}")
-                rec.add(probe="milestone_ckpt", step=step, path=str(ckpt_path))
-                if args.eval_at_milestones and val_items:
-                    eval_predictor_stats(args, model, decoder, codebook, predictor,
-                                         val_items, rec, f"val_stats_step{step}",
-                                         max_items=args.val_stats_items)
-                    rows = eval_quantized_replacement(
-                        args, model, metric, decoder, codebook, predictor, val_items,
-                        rec, f"val_quant_step{step}", args.eval_modes,
-                        args.eval_p, max_items=args.val_eval_items)
-                    all_eval_rows.extend(rows)
-                    if args.eval_set_steps > 0:
-                        set_rows = eval_set_by_set(
-                            args, model, metric, decoder, codebook, predictor, val_items,
-                            rec, f"val_set_step{step}", args.eval_set_steps,
-                            args.eval_set_k, max_items=args.eval_set_items)
-                        all_set_rows.extend(set_rows)
-                    predictor.train()
+                    latent, cond_x = build_predictor_inputs(decoder, it, args.device)
+                logits = predictor(latent, cond_x, codebook, labels=labels, revealed_mask=rev)
+                masked = ~rev
+                loss = F.cross_entropy(logits[masked], labels[masked])
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                gn = float(torch.nn.utils.clip_grad_norm_(predictor.parameters(), 1.0).item())
+                opt.step()
+                sched.step()
+                lv = float(loss.detach().item())
+                loss_hist.append(lv)
+                if step == 1 or step % args.log_every == 0 or step == args.steps or step in milestones:
+                    recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
+                    with torch.no_grad():
+                        acc = (logits[masked].argmax(dim=-1) == labels[masked]).float().mean().item()
+                        ent = entropy_from_logits(logits[masked]).mean().item()
+                    mem = torch.cuda.max_memory_allocated(args.device) / 1e9
+                    log(f"s1 step {step}/{args.steps} ce={lv:.4f} avg{min(args.log_every, step)}={recent:.4f} "
+                        f"bits/tok={lv/math.log(2):.3f} acc={acc:.3f} ent={ent:.3f} "
+                        f"reveal={k_rev/n_slots:.2f} lr={opt.param_groups[0]['lr']:.2e} "
+                        f"grad={gn:.3f} mem={mem:.2f}G elapsed={time.time()-t0:.1f}s")
+                    rec.add(probe="stage1_step", step=step, ce=lv, ce_avg=recent,
+                            bits_per_token=lv / math.log(2.0), acc=acc, entropy=ent,
+                            reveal_frac=k_rev / n_slots, lr=opt.param_groups[0]["lr"],
+                            grad_norm=gn, mem_gb=mem, elapsed_s=time.time() - t0)
+                if step in milestones:
+                    ckpt_path = out_root / "ar" / f"predictor_{args.tag}_s1_step{step}.pt"
+                    torch.save(dict(step=step,
+                                    predictor_state_dict={k: v.detach().cpu()
+                                                          for k, v in predictor.state_dict().items()},
+                                    args=vars(args), codebook=args.codebook), ckpt_path)
+                    log(f"s1 milestone ckpt saved {ckpt_path}")
+                    rec.add(probe="s1_milestone_ckpt", step=step, path=str(ckpt_path))
+                    if args.eval_at_milestones and val_items:
+                        eval_all_at_milestone(args, model, metric, decoder, codebook, predictor,
+                                              val_items, rec, f"s1step{step}",
+                                              all_eval_rows, all_set_rows)
+
+        # ---------------- Stage 2: set-by-set rollout training ----------------
+        if args.stage2_steps > 0:
+            predictor.train()
+            opt2 = torch.optim.AdamW(predictor.parameters(), lr=args.lr,
+                                     weight_decay=args.weight_decay)
+            sched2 = torch.optim.lr_scheduler.LambdaLR(
+                opt2, make_lr_lambda(args.stage2_steps, args.stage2_warmup_steps))
+            milestones2 = sorted(set([
+                max(1, args.stage2_steps // 4),
+                max(1, args.stage2_steps // 2),
+                args.stage2_steps,
+            ]))
+            n_steps = args.stage2_set_steps
+            log(f"stage2 start steps={args.stage2_steps} milestones={milestones2} "
+                f"set_steps={n_steps} k_range=[{args.stage2_k_min},{args.stage2_k_max}] "
+                f"min_tf={args.stage2_min_tf_prob}")
+            loss_hist = []
+            t0 = time.time()
+            for step in range(1, args.stage2_steps + 1):
+                it = random.choice(train_items)
+                labels = it["ar_labels"].unsqueeze(0).to(args.device)
+                n_slots = labels.shape[1]
+                with torch.no_grad():
+                    latent, cond_x = build_predictor_inputs(decoder, it, args.device)
+                kmax = n_steps if args.stage2_k_max < 0 else min(n_steps, args.stage2_k_max)
+                kmin = max(0, min(kmax, args.stage2_k_min))
+                k_transmit = random.randint(kmin, kmax)
+                tf_prob = 1.0 - (1.0 - args.stage2_min_tf_prob) * min(
+                    1.0, float(step) / float(max(1, args.stage2_steps)))
+                opt2.zero_grad(set_to_none=True)
+                cur_labels = torch.zeros_like(labels)
+                revealed = torch.zeros(labels.shape, dtype=torch.bool, device=args.device)
+                steps_left = n_steps
+                total_ce_raw = 0.0
+                total_count = 0
+                total_correct = 0
+                for t in range(n_steps):
+                    remaining = ~revealed
+                    rem_count = remaining.sum(dim=-1)
+                    if int(rem_count.max().item()) == 0:
+                        break
+                    logits = predictor(latent, cond_x, codebook,
+                                       labels=cur_labels, revealed_mask=revealed)
+                    with torch.no_grad():
+                        ent = entropy_from_logits(logits)
+                        k_rows = torch.clamp(
+                            torch.ceil(rem_count.float() / max(1, steps_left)).long(), min=1)
+                        if t < k_transmit:
+                            score = ent.masked_fill(~remaining, -1e9)
+                        else:
+                            score = (-ent).masked_fill(~remaining, -1e9)
+                        sel = _select_topk_per_row(score, remaining, k_rows)
+                    ce_raw = F.cross_entropy(logits[sel], labels[sel], reduction="sum")
+                    total_ce_raw += float(ce_raw.detach().item())
+                    total_count += int(sel.sum().item())
+                    with torch.no_grad():
+                        total_correct += int((logits[sel].detach().argmax(dim=-1)
+                                              == labels[sel]).sum().item())
+                        pred = logits.argmax(dim=-1)
+                        if t < k_transmit:
+                            next_lab = labels
+                        elif tf_prob >= 1.0:
+                            next_lab = labels
+                        elif tf_prob <= 0.0:
+                            next_lab = pred
+                        else:
+                            use_gt = torch.rand(labels.shape, device=args.device) < tf_prob
+                            next_lab = torch.where(use_gt, labels, pred)
+                        cur_labels = torch.where(sel, next_lab, cur_labels)
+                        revealed = revealed | sel
+                    (ce_raw / float(n_slots)).backward()
+                    steps_left -= 1
+                gn = float(torch.nn.utils.clip_grad_norm_(predictor.parameters(), 1.0).item())
+                opt2.step()
+                sched2.step()
+                lv = total_ce_raw / float(max(1, total_count))
+                loss_hist.append(lv)
+                if step == 1 or step % args.log_every == 0 or step == args.stage2_steps or step in milestones2:
+                    recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
+                    acc = float(total_correct) / float(max(1, total_count))
+                    mem = torch.cuda.max_memory_allocated(args.device) / 1e9
+                    log(f"s2 step {step}/{args.stage2_steps} ce={lv:.4f} "
+                        f"avg{min(args.log_every, step)}={recent:.4f} "
+                        f"bits/tok={lv/math.log(2):.3f} acc={acc:.3f} "
+                        f"K={k_transmit}/{n_steps} tf={tf_prob:.2f} "
+                        f"lr={opt2.param_groups[0]['lr']:.2e} grad={gn:.3f} "
+                        f"mem={mem:.2f}G elapsed={time.time()-t0:.1f}s")
+                    rec.add(probe="stage2_step", step=step, ce=lv, ce_avg=recent,
+                            bits_per_token=lv / math.log(2.0), acc=acc,
+                            k_transmit=k_transmit, n_steps=n_steps, tf_prob=tf_prob,
+                            lr=opt2.param_groups[0]["lr"], grad_norm=gn,
+                            mem_gb=mem, elapsed_s=time.time() - t0)
+                if step in milestones2:
+                    ckpt_path = out_root / "ar" / f"predictor_{args.tag}_s2_step{step}.pt"
+                    torch.save(dict(step=step,
+                                    predictor_state_dict={k: v.detach().cpu()
+                                                          for k, v in predictor.state_dict().items()},
+                                    args=vars(args), codebook=args.codebook), ckpt_path)
+                    log(f"s2 milestone ckpt saved {ckpt_path}")
+                    rec.add(probe="s2_milestone_ckpt", step=step, path=str(ckpt_path))
+                    if args.eval_at_milestones and val_items:
+                        eval_all_at_milestone(args, model, metric, decoder, codebook, predictor,
+                                              val_items, rec, f"s2step{step}",
+                                              all_eval_rows, all_set_rows)
 
         ga_module._HAS_FLASH_ATTN = old_flash
         sp = out_root / "results" / f"ar_{args.tag}.summary.json"
         with open(sp, "w", encoding="utf-8") as f:
-            json.dump(dict(args=vars(args), eval_rows=aggregate_rows(all_eval_rows),
+            json.dump(dict(args=vars(args), stage0_rows=all_stage0_rows,
+                           eval_rows=aggregate_rows(all_eval_rows),
                            set_rows=all_set_rows),
                       f, indent=2, ensure_ascii=False, default=str)
         log(f"summary -> {sp}")
     finally:
         rec.close()
-    log("AR STAGE1 DONE")
+    log("AR TRAIN ALL DONE")
 
 
 if __name__ == "__main__":
