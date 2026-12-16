@@ -30,7 +30,7 @@ cd "$REPO"
   --vp_k4nn "${VP_K4NN:-8}" \
   --vp_vector_norm none-var \
   --vp_chunk_size "${VP_CHUNK:-128}" \
-  --vp_update_prob "${VP_UPDATE_PROB:-0.1}" \
+  --vp_update_prob "${VP_UPDATE_PROB:-1.0}" \
   --norm_weight "${VP_NORM_W:-1.0}" \
   --vq_set_steps "${VP_SET_STEPS:-8}" \
   --vq_p0_prob "${VP_P0:-0.15}" --vq_p1_prob "${VP_P1:-0.25}" \

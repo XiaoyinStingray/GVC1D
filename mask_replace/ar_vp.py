@@ -231,7 +231,7 @@ def main():
     p.add_argument("--vp_k4nn", type=int, default=8)
     p.add_argument("--vp_vector_norm", default="none-var")
     p.add_argument("--vp_chunk_size", type=int, default=128)
-    p.add_argument("--vp_update_prob", type=float, default=0.1)
+    p.add_argument("--vp_update_prob", type=float, default=1.0)
     # training
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--warmup_steps", type=int, default=200)
