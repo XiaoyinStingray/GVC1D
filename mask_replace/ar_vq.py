@@ -240,7 +240,9 @@ def main():
     p.add_argument("--vq_dim", type=int, default=256)
     p.add_argument("--lr_decoder", type=float, default=1e-5)
     p.add_argument("--lr_adapter", type=float, default=5e-5)
-    p.add_argument("--lr_proj", type=float, default=2e-4)
+    p.add_argument("--lr_proj", type=float, default=5e-5)
+    p.add_argument("--freeze_adapter", type=int, default=1)
+    p.add_argument("--codebook_batch_items", type=int, default=16)
     p.add_argument("--weight_decay", type=float, default=1e-4)
     p.add_argument("--vq_codebook_weight", type=float, default=0.0)
     p.add_argument("--vq_commit_weight", type=float, default=0.25)
@@ -345,10 +347,11 @@ def main():
             proj_enc.bias.copy_(enc_b)
             proj_dec.weight.copy_(dec_w)
             proj_dec.bias.copy_(dec_b)
-        # Fixed PCA bottleneck (explained variance already >99% at d=256):
-        # keep P/Q frozen for optimization stability; train adapter/codebook/decoder.
-        proj_enc.requires_grad_(False)
-        proj_dec.requires_grad_(False)
+        # Learned projection P/Q initialized from PCA; adapter frozen by default
+        # so the target token manifold is stable while P/Q learn a codebook-friendly
+        # bottleneck (standard VQ-VAE encoder-projection setup).
+        proj_enc.requires_grad_(True)
+        proj_dec.requires_grad_(True)
         with torch.no_grad():
             Z = proj_enc(X)
             codebook_init, cb_meta = fit_kmeans(
@@ -365,12 +368,20 @@ def main():
         total_revived = 0
 
         decoder.requires_grad_(True)
-        adapter.requires_grad_(True)
-
-        opt = torch.optim.AdamW([
+        if args.freeze_adapter:
+            adapter.requires_grad_(False)
+            log("adapter frozen; training decoder + P/Q + codebook(EMA)")
+        else:
+            adapter.requires_grad_(True)
+            log("adapter unfrozen; training decoder + adapter + P/Q + codebook(EMA)")
+        param_groups = [
             {"params": decoder.parameters(), "lr": args.lr_decoder},
-            {"params": adapter.parameters(), "lr": args.lr_adapter},
-        ], weight_decay=args.weight_decay)
+            {"params": proj_enc.parameters(), "lr": args.lr_proj},
+            {"params": proj_dec.parameters(), "lr": args.lr_proj},
+        ]
+        if not args.freeze_adapter:
+            param_groups.append({"params": adapter.parameters(), "lr": args.lr_adapter})
+        opt = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
 
         def lr_lambda(step):
             if step < args.warmup_steps:
@@ -386,7 +397,8 @@ def main():
             f"set_steps={args.vq_set_steps} p0={args.vq_p0_prob} p1={args.vq_p1_prob} "
             f"ema_decay={args.ema_decay} dead_window={args.dead_window_steps} "
             f"dead_interval={args.dead_revive_interval} dead_max={args.dead_max_revive} "
-            f"commit_w={args.vq_commit_weight} frozen_pca=True")
+            f"commit_w={args.vq_commit_weight} freeze_adapter={args.freeze_adapter} "
+            f"cb_batch_items={args.codebook_batch_items} lr_proj={args.lr_proj}")
 
         def proj_meta():
             return dict(
@@ -429,17 +441,30 @@ def main():
         t0 = time.time()
         grid = decoder.grid_size
         n_slots = grid * grid
+        cb_batch = max(1, int(args.codebook_batch_items))
         for step in range(1, args.steps + 1):
-            it = random.choice(train_items)
-            enc = it["enc_tokens"].to(args.device, dtype=torch.float32)
-            x_tok = adapter(enc)  # [N,256,1024]
-            z_e = proj_enc(x_tok)  # [N,256,d], grad -> adapter + P
-            # VQ assignment + EMA codebook update + dead-code revival (no grad, in d-space)
+            n_pick = min(cb_batch, len(train_items))
+            batch_items = random.sample(train_items, n_pick)
+            encs_batch = torch.cat([
+                bi["enc_tokens"].to(args.device, dtype=torch.float32)
+                for bi in batch_items], dim=0)
             with torch.no_grad():
-                z_det = z_e.detach()
-                idx = vq_assign_indices(z_det, codebook)
+                x_all = adapter(encs_batch)  # [n_pick,256,1024]
+                z_all = proj_enc(x_all)      # [n_pick,256,d] codebook stats
+            choose = random.randrange(n_pick)
+            it = batch_items[choose]
+            if args.freeze_adapter:
+                x_tok = x_all[choose:choose + 1]
+            else:
+                enc_single = it["enc_tokens"].to(args.device, dtype=torch.float32)
+                x_tok = adapter(enc_single)
+            z_e = proj_enc(x_tok)  # [1,256,d], grad -> P
+            # VQ assignment + EMA codebook update + dead-code revival on richer batch
+            with torch.no_grad():
+                z_det = z_all.detach()
+                idx_all = vq_assign_indices(z_det, codebook)
                 k_size = codebook.shape[0]
-                flat_idx = idx.reshape(-1)
+                flat_idx = idx_all.reshape(-1)
                 xf = z_det.reshape(-1, z_det.shape[-1])
                 counts = torch.bincount(flat_idx, minlength=k_size).float()
                 used = (counts > 0).nonzero(as_tuple=False).reshape(-1)
@@ -459,22 +484,23 @@ def main():
                     dead_idx = dead.nonzero(as_tuple=False).reshape(-1)
                     n_dead_all = int(dead_idx.numel())
                     if n_dead_all > 0 and args.dead_max_revive > 0:
-                        # revive at most dead_max_revive oldest dead entries per interval
                         order = torch.argsort(ema_last_used[dead_idx])
-                        chosen = dead_idx[order[:min(n_dead_all, args.dead_max_revive)]]
-                        n_rev = int(chosen.numel())
+                        chosen_dead = dead_idx[order[:min(n_dead_all, args.dead_max_revive)]]
+                        n_rev = int(chosen_dead.numel())
                         ridx = torch.randint(0, xf.shape[0], (n_rev,),
                                              device=xf.device)
-                        codebook.data[chosen] = xf[ridx].clone()
-                        ema_last_used[chosen] = step
+                        codebook.data[chosen_dead] = xf[ridx].clone()
+                        ema_last_used[chosen_dead] = step
                         revived = n_rev
                         total_revived += n_rev
-                q_z = codebook[idx]
-                # per-step utilization stats
+                idx_cur = vq_assign_indices(z_e.detach(), codebook)
+                q_z = codebook[idx_cur]
+                # per-step utilization stats from richer codebook batch
                 c_nz = counts[counts > 0]
                 probs = c_nz / c_nz.sum().clamp_min(1.0)
                 active = int(c_nz.numel())
                 ppl = float(torch.exp(-(probs * probs.log()).sum()).item())
+                n_stat_tokens = int(xf.shape[0])
             # straight-through in low-d VQ space; decoder sees Q(q_z) exactly
             q_z_st = z_e + (q_z - z_e).detach()
             q_dec = proj_dec(q_z_st)  # [N,256,1024]
@@ -524,9 +550,14 @@ def main():
                 return math.sqrt(tot)
 
             gn_d = _gn(decoder.parameters())
-            gn_a = _gn(adapter.parameters())
-            torch.nn.utils.clip_grad_norm_(
-                list(decoder.parameters()) + list(adapter.parameters()), 1.0)
+            gn_a = _gn(adapter.parameters()) if not args.freeze_adapter else 0.0
+            gn_p = _gn(list(proj_enc.parameters()) + list(proj_dec.parameters()))
+            clip_params = (list(decoder.parameters()) +
+                           list(proj_enc.parameters()) +
+                           list(proj_dec.parameters()))
+            if not args.freeze_adapter:
+                clip_params += list(adapter.parameters())
+            torch.nn.utils.clip_grad_norm_(clip_params, 1.0)
             opt.step()
             sched.step()
             lv = float(loss.detach().item())
@@ -539,10 +570,10 @@ def main():
                     f"rec={float(rec_loss.detach()):.4f} zmse={codebook_rel:.4f} "
                     f"cm={float(commit_loss.detach()):.4f} tok_rel={tok_mse/tok_var:.4f} "
                     f"act={active}/{codebook.shape[0]} ppl={ppl:.0f} "
-                    f"rev={revived}/{n_dead_all} "
+                    f"rev={revived}/{n_dead_all} tokens={n_stat_tokens} "
                     f"set={t_set}/{args.vq_set_steps} frac={k_rep/n_slots:.3f} "
                     f"lr_d={opt.param_groups[0]['lr']:.2e} "
-                    f"gd={gn_d:.2f} ga={gn_a:.3f} mem={mem:.2f}G "
+                    f"gd={gn_d:.2f} gp={gn_p:.2f} ga={gn_a:.3f} mem={mem:.2f}G "
                     f"elapsed={time.time()-t0:.1f}s")
                 rec.add(probe="vq_train_step", step=step, loss=lv, loss_avg=recent,
                         rec_loss=float(rec_loss.detach()),
@@ -551,10 +582,11 @@ def main():
                         commit_loss=float(commit_loss.detach()),
                         tok_rel=tok_mse / tok_var,
                         active_codes=active, perplexity=ppl, revived=revived,
-                        dead_total=n_dead_all, total_revived=total_revived,
+                        dead_total=n_dead_all, stat_tokens=n_stat_tokens,
+                        total_revived=total_revived,
                         set_step=int(t_set), replaced_frac=k_rep / n_slots,
                         lr_decoder=opt.param_groups[0]["lr"],
-                        grad_decoder=gn_d, grad_adapter=gn_a,
+                        grad_decoder=gn_d, grad_adapter=gn_a, grad_proj=gn_p,
                         mem_gb=mem, elapsed_s=time.time() - t0)
             if step in milestones:
                 ckpt_path = out_root / "ar" / f"vq_{args.tag}_step{step}.pt"

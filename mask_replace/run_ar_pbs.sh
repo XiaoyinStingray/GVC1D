@@ -21,8 +21,11 @@ cd "$REPO"
   --train_clips "${ARQ_TRAIN_CLIPS:-2048}" --val_clips "${ARQ_VAL_CLIPS:-64}" \
   --steps "${ARQ_STEPS:-20000}" --warmup_steps "${ARQ_WARMUP:-200}" \
   --vq_dim "${ARQ_VQ_DIM:-256}" \
+  --freeze_adapter "${ARQ_FREEZE_ADAPTER:-1}" \
+  --codebook_batch_items "${ARQ_CB_BATCH_ITEMS:-16}" \
   --lr_decoder "${ARQ_LR_DECODER:-1e-5}" \
   --lr_adapter "${ARQ_LR_ADAPTER:-5e-5}" \
+  --lr_proj "${ARQ_LR_PROJ:-5e-5}" \
   --codebook_size "${ARQ_CODEBOOK_SIZE:-4096}" \
   --codebook_train_items "${ARQ_CB_TRAIN_ITEMS:-1024}" \
   --codebook_max_tokens "${ARQ_CB_MAX_TOKENS:-262144}" \
