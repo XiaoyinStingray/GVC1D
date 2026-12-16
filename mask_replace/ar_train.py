@@ -44,29 +44,103 @@ from mask_replace.finetune_big import (
     cast_item_for_decoder, MaskAdapter,
 )
 from mask_replace.ar_model import (
-    load_codebook, quantize_tokens, entropy_from_logits, bits_from_logits,
-    CodebookSetPredictor, build_predictor_inputs, rollout_set_by_set,
-    _select_topk_per_row,
+    load_codebook, quantize_tokens, fit_kmeans, entropy_from_logits,
+    bits_from_logits, CodebookSetPredictor, build_predictor_inputs,
+    rollout_set_by_set, _select_topk_per_row,
 )
 
 
-def attach_ar_labels(items, model, codebook, device, role, batch_size=16):
+def attach_ar_labels(items, model, codebook, device, role, adapter=None, batch_size=16):
+    """Attach codebook labels for each item.
+
+    If adapter is given (default in new pipeline): target image tokens are
+    adapter(enc_tokens) in decoder token space (the exact tokens decoder was
+    fine-tuned to consume).  Otherwise fallback to decoder-native target
+    cond_patch_embed(target) tokens.
+    """
     decoder = model.decoder
     t0 = time.time()
     for s in range(0, len(items), batch_size):
         batch = items[s:s + batch_size]
-        targets = torch.stack([it["target"] for it in batch], dim=0).to(device=device).float()
-        with torch.no_grad():
-            feat = decoder.cond_patch_embed(targets)  # [B,width,gh,gw]
-            b, width, gh, gw = feat.shape
-            toks = feat.reshape(b, width, gh * gw).permute(0, 2, 1).contiguous()
-            labels = quantize_tokens(toks, codebook)
-        for it, lab in zip(batch, labels):
-            it["ar_labels"] = lab.detach().cpu().long()
+        if adapter is not None:
+            encs = [it["enc_tokens"].to(device=device, dtype=torch.float32) for it in batch]
+            with torch.no_grad():
+                toks = adapter(torch.cat(encs, dim=0))
+                labels = quantize_tokens(toks, codebook)
+            off = 0
+            for it, enc in zip(batch, encs):
+                n = enc.shape[0]
+                it["ar_labels"] = labels[off:off + n].detach().cpu().long()
+                off += n
+        else:
+            targets = torch.stack([it["target"] for it in batch], dim=0).to(
+                device=device, dtype=torch.float32)
+            with torch.no_grad():
+                feat = decoder.cond_patch_embed(targets)  # [B,width,gh,gw]
+                b, width, gh, gw = feat.shape
+                toks = feat.reshape(b, width, gh * gw).permute(0, 2, 1).contiguous()
+                labels = quantize_tokens(toks, codebook)
+            for it, lab in zip(batch, labels):
+                it["ar_labels"] = lab.detach().cpu().long()
         if s == 0 or (s // batch_size + 1) % 100 == 0:
             log(f"attach ar_labels {role}: {min(s+batch_size, len(items))}/{len(items)} "
                 f"elapsed={time.time()-t0:.1f}s")
     log(f"{role} ar_labels attached: {len(items)} items elapsed={time.time()-t0:.1f}s")
+
+
+def build_adapter_codebooks(args, train_items, adapter, codebook_sizes, out_dir,
+                            device):
+    """Build codebooks in decoder token space from adapter(enc_tokens) targets."""
+    if not train_items:
+        raise RuntimeError("no train_items to build codebook")
+    rng = random.Random(args.seed)
+    n_pick = min(len(train_items), args.codebook_train_items)
+    sampled = rng.sample(train_items, n_pick)
+    chunks = []
+    t0 = time.time()
+    with torch.no_grad():
+        for s in range(0, len(sampled), 64):
+            batch = sampled[s:s + 64]
+            enc = torch.cat([it["enc_tokens"].to(device=device, dtype=torch.float32)
+                             for it in batch], dim=0)
+            toks = adapter(enc)  # [B,256,1024]
+            chunks.append(toks.reshape(-1, toks.shape[-1]).to(
+                dtype=torch.float16, device="cpu"))
+            if s == 0 or (s // 64 + 1) % 8 == 0:
+                log(f"codebook target extract: {min(s+64, len(sampled))}/{len(sampled)} "
+                    f"elapsed={time.time()-t0:.1f}s")
+    X_cpu = torch.cat(chunks, dim=0)
+    del chunks
+    g = torch.Generator(device="cpu").manual_seed(args.seed)
+    if X_cpu.shape[0] > args.codebook_max_tokens:
+        sel = torch.randperm(X_cpu.shape[0], generator=g)[:args.codebook_max_tokens]
+        X_cpu = X_cpu[sel]
+    X = X_cpu.float().to(device)
+    log(f"adapter codebook target tokens={X.shape[0]} dim={X.shape[1]} "
+        f"sizes={codebook_sizes}")
+    out_paths = {}
+    for K in codebook_sizes:
+        K = int(K)
+        path = out_dir / f"codebook_{args.codebook_prefix}{K}.pt"
+        if path.exists() and not args.rebuild_codebook:
+            cb, meta = load_codebook(str(path), device)
+            log(f"reuse codebook {path} K={cb.shape[0]}")
+            out_paths[K] = (path, meta)
+            continue
+        centroids, meta = fit_kmeans(
+            X, k=K, iters=args.codebook_kmeans_iters, seed=args.seed,
+            device=device, log_fn=log)
+        meta.update(target="adapter_enc", init_ckpt=args.init_ckpt,
+                    train_items=n_pick, tokens_used=int(X.shape[0]),
+                    codebook_sizes=list(codebook_sizes))
+        torch.save(dict(centroids=centroids, meta=meta), path)
+        with open(out_dir / f"codebook_{args.codebook_prefix}{K}.meta.json", "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, ensure_ascii=False, default=str)
+        log(f"codebook saved {path} K={centroids.shape[0]} "
+            f"recon_mse={meta['recon_mse']:.5f} rel={meta['recon_rel']:.4f}")
+        out_paths[K] = (path, meta)
+    return out_paths
 
 
 def top_p_by_score(scores, p, largest=True):
@@ -263,18 +337,31 @@ def eval_stage0(args, model, metric, decoder, codebooks, adapter, val_items,
     pos = decoder.positional_embedding[1:1 + n_slots].detach().float()
     dec_dtype = next(decoder.parameters()).dtype
     items = val_items[:max_items]
-    # raw decoder-native target tokens (CPU float16 to save RAM)
+    # raw decoder-side image tokens (CPU float16 to save RAM)
     raw_tokens = []
     with torch.no_grad():
-        for s in range(0, len(items), 16):
-            batch = items[s:s + 16]
-            targets = torch.stack([it["target"] for it in batch], dim=0).to(
-                device=device, dtype=torch.float32)
-            feat = decoder.cond_patch_embed(targets)
-            b, width, gh, gw = feat.shape
-            toks = feat.reshape(b, width, gh * gw).permute(0, 2, 1).contiguous()
-            for j in range(b):
-                raw_tokens.append(toks[j].detach().to(dtype=torch.float16, device="cpu"))
+        if adapter is not None:
+            for s in range(0, len(items), 16):
+                batch = items[s:s + 16]
+                encs = [it["enc_tokens"].to(device=device, dtype=torch.float32)
+                        for it in batch]
+                toks = adapter(torch.cat(encs, dim=0))
+                off = 0
+                for enc in encs:
+                    n = enc.shape[0]
+                    raw_tokens.append(toks[off:off + n].detach().to(
+                        dtype=torch.float16, device="cpu"))
+                    off += n
+        else:
+            for s in range(0, len(items), 16):
+                batch = items[s:s + 16]
+                targets = torch.stack([it["target"] for it in batch], dim=0).to(
+                    device=device, dtype=torch.float32)
+                feat = decoder.cond_patch_embed(targets)
+                b, width, gh, gw = feat.shape
+                toks = feat.reshape(b, width, gh * gw).permute(0, 2, 1).contiguous()
+                for j in range(b):
+                    raw_tokens.append(toks[j].detach().to(dtype=torch.float16, device="cpu"))
     rows = []
     with torch.no_grad():
         # base p=0 once
@@ -330,8 +417,8 @@ def eval_stage0(args, model, metric, decoder, codebooks, adapter, val_items,
         if adapter is not None:
             for i, item in enumerate(items):
                 item_dec = cast_item_for_decoder(item, dec_dtype, device)
-                enc = item["enc_tokens"].to(device=device, dtype=torch.float32)
-                content = (adapter(enc) + pos.unsqueeze(0)).to(dtype=dec_dtype)
+                raw = raw_tokens[i].to(device=device, dtype=torch.float32)
+                content = (raw + pos.unsqueeze(0).to(raw.dtype)).to(dtype=dec_dtype)
                 for pval in eval_p:
                     if pval <= 0.0:
                         continue
@@ -426,6 +513,14 @@ def main():
     p.add_argument("--stage0_eval", type=int, default=0)
     p.add_argument("--stage0_only", type=int, default=0)
     p.add_argument("--stage0_codebooks", nargs="*", default=[])
+    p.add_argument("--stage0_auto_select", type=int, default=0)
+    p.add_argument("--stage0_select_tol", type=float, default=0.01)
+    p.add_argument("--build_codebooks", nargs="*", type=int, default=[])
+    p.add_argument("--rebuild_codebook", type=int, default=0)
+    p.add_argument("--codebook_train_items", type=int, default=1024)
+    p.add_argument("--codebook_max_tokens", type=int, default=262144)
+    p.add_argument("--codebook_kmeans_iters", type=int, default=25)
+    p.add_argument("--codebook_prefix", default="adapter_k")
     p.add_argument("--stage2_steps", type=int, default=0)
     p.add_argument("--stage2_lr", type=float, default=1e-4)
     p.add_argument("--stage2_warmup_steps", type=int, default=200)
@@ -472,13 +567,6 @@ def main():
     (out_root / "results").mkdir(parents=True, exist_ok=True)
     (out_root / "logs").mkdir(parents=True, exist_ok=True)
     (out_root / "ar").mkdir(parents=True, exist_ok=True)
-    if not args.codebook:
-        args.codebook = str(out_root / "ar" / "codebook_k1024.pt")
-    if not Path(args.codebook).exists():
-        raise FileNotFoundError(f"codebook not found: {args.codebook}")
-    codebook, cb_meta = load_codebook(args.codebook, args.device)
-    log(f"codebook loaded: {args.codebook} K={codebook.shape[0]} dim={codebook.shape[1]} "
-        f"meta_keys={list(cb_meta.keys())[:6]}")
 
     cfg = OmegaConf.load(Path(args.ckpt_root) / "32x16" / "config.yaml")
     model = GVC1D(cfg)
@@ -521,35 +609,56 @@ def main():
         old_flash = ga_module._HAS_FLASH_ATTN
         ga_module._HAS_FLASH_ATTN = False
 
+        # load adapter (used for decoder-side image-token target / codebook / labels)
+        adapter = None
+        if "adapter_state_dict" in ckpt:
+            ca = ckpt.get("args", {}) if isinstance(ckpt.get("args", {}), dict) else {}
+            adapter = MaskAdapter(
+                in_dim=768, out_dim=decoder.width,
+                hidden=int(ca.get("adapter_hidden", 2048)),
+                grid=decoder.grid_size,
+                use_conv=bool(ca.get("adapter_conv", 1)),
+            ).to(args.device).float()
+            adapter.load_state_dict(ckpt["adapter_state_dict"], strict=True)
+            adapter.eval()
+            log("adapter_continuous loaded from init ckpt")
+        if args.build_codebooks:
+            if not train_items:
+                raise RuntimeError("--build_codebooks needs train items (not stage0_only)")
+            if adapter is None:
+                raise RuntimeError("--build_codebooks needs adapter_state_dict in init_ckpt")
+            built = build_adapter_codebooks(
+                args, train_items, adapter, args.build_codebooks, out_root / "ar",
+                args.device)
+            built_paths = [str(built[int(K)][0]) for K in sorted(built.keys())]
+        else:
+            built_paths = []
+
+        cb_paths = list(args.stage0_codebooks) if args.stage0_codebooks else (
+            built_paths if built_paths else ([args.codebook] if args.codebook else []))
+        cb_specs = []
+        cb_path_by_name = {}
+        seen = set()
+        for cb_path in cb_paths:
+            pth = Path(cb_path)
+            if not pth.exists():
+                log(f"WARN codebook missing: {cb_path}")
+                continue
+            cb_i, meta_i = load_codebook(str(pth), args.device)
+            name = pth.stem.replace("codebook_", "")
+            if name in seen:
+                continue
+            seen.add(name)
+            cb_specs.append((name, cb_i, meta_i))
+            cb_path_by_name[name] = str(pth)
+            log(f"codebook {name}: K={cb_i.shape[0]} "
+                f"recon_rel={meta_i.get('recon_rel', meta_i.get('meta', {}).get('recon_rel', -1))}")
+
+        selected_codebook = None
+        selected_meta = None
         if args.stage0_eval or args.stage0_only:
-            cb_paths = list(args.stage0_codebooks) if args.stage0_codebooks else [args.codebook]
-            cb_specs = []
-            seen = set()
-            for cb_path in cb_paths:
-                pth = Path(cb_path)
-                if not pth.exists():
-                    log(f"WARN stage0 codebook missing: {cb_path}")
-                    continue
-                cb_i, meta_i = load_codebook(str(pth), args.device)
-                name = pth.stem.replace("codebook_", "")
-                if name in seen:
-                    continue
-                seen.add(name)
-                cb_specs.append((name, cb_i, meta_i))
-                log(f"stage0 codebook {name}: K={cb_i.shape[0]} "
-                    f"recon_rel={meta_i.get('recon_rel', meta_i.get('meta', {}).get('recon_rel', -1))}")
-            adapter = None
-            if "adapter_state_dict" in ckpt:
-                ca = ckpt.get("args", {}) if isinstance(ckpt.get("args", {}), dict) else {}
-                adapter = MaskAdapter(
-                    in_dim=768, out_dim=decoder.width,
-                    hidden=int(ca.get("adapter_hidden", 2048)),
-                    grid=decoder.grid_size,
-                    use_conv=bool(ca.get("adapter_conv", 1)),
-                ).to(args.device).float()
-                adapter.load_state_dict(ckpt["adapter_state_dict"], strict=True)
-                adapter.eval()
-                log("stage0 adapter_continuous baseline loaded from init ckpt")
+            if not cb_specs:
+                raise RuntimeError("no codebooks available for stage0 eval")
             all_stage0_rows = eval_stage0(
                 args, model, metric, decoder, cb_specs, adapter, val_items, rec,
                 args.eval_p, max_items=args.val_eval_items)
@@ -563,9 +672,66 @@ def main():
                 log(f"summary -> {sp}")
                 log("AR STAGE0 ONLY DONE")
                 return
+            if args.stage0_auto_select and cb_specs:
+                cont_rows = [r for r in all_stage0_rows
+                             if r["codebook"] == "adapter_continuous"]
+                p_pos = [float(v) for v in args.eval_p if v > 0]
 
-        attach_ar_labels(train_items, model, codebook, args.device, "train")
-        attach_ar_labels(val_items, model, codebook, args.device, "val")
+                def cb_score(name):
+                    vals = []
+                    for pval in p_pos:
+                        cr = [r for r in all_stage0_rows
+                              if r["codebook"] == name and r["p"] == pval]
+                        if not cr:
+                            continue
+                        lp = float(np.mean([r["lpips"] for r in cr]))
+                        di = float(np.mean([r["dists"] for r in cr]))
+                        cnt = [r for r in cont_rows if r["p"] == pval]
+                        if cnt:
+                            clp = float(np.mean([r["lpips"] for r in cnt]))
+                            cdi = float(np.mean([r["dists"] for r in cnt]))
+                            vals.extend([lp / clp - 1.0, di / cdi - 1.0])
+                        else:
+                            vals.extend([lp, di])
+                    return float(np.mean(vals)) if vals else 1e9
+
+                scores = {name: cb_score(name) for name, _, _ in cb_specs}
+                best = min(scores.values())
+                chosen = None
+                for name, cb_i, meta_i in sorted(cb_specs,
+                                                  key=lambda x: int(x[1].shape[0])):
+                    if scores[name] <= best + args.stage0_select_tol:
+                        chosen = (name, cb_i, meta_i)
+                        break
+                if chosen is None:
+                    chosen = min(cb_specs, key=lambda x: scores[x[0]])
+                selected_name, selected_codebook, selected_meta = chosen
+                args.codebook = cb_path_by_name[selected_name]
+                log(f"stage0 auto-select scores={scores} best={best:.4f} "
+                    f"chosen={selected_name} tol={args.stage0_select_tol}")
+            elif args.codebook and args.codebook in cb_path_by_name.values():
+                for name, cb_i, meta_i in cb_specs:
+                    if cb_path_by_name[name] == args.codebook:
+                        selected_codebook, selected_meta = cb_i, meta_i
+                        break
+
+        if selected_codebook is None:
+            if not args.codebook:
+                if built_paths:
+                    args.codebook = built_paths[0]
+                elif cb_specs:
+                    args.codebook = cb_path_by_name[cb_specs[0][0]]
+            if not args.codebook or not Path(args.codebook).exists():
+                raise FileNotFoundError(f"codebook not found: {args.codebook}")
+            codebook, cb_meta = load_codebook(args.codebook, args.device)
+        else:
+            codebook, cb_meta = selected_codebook, selected_meta
+        log(f"using codebook: {args.codebook} K={codebook.shape[0]} dim={codebook.shape[1]}")
+
+        attach_ar_labels(train_items, model, codebook, args.device, "train",
+                         adapter=adapter)
+        attach_ar_labels(val_items, model, codebook, args.device, "val",
+                         adapter=adapter)
 
         predictor = CodebookSetPredictor(
             width=decoder.width, n_slots=decoder.grid_size ** 2,

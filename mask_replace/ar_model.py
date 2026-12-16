@@ -34,6 +34,54 @@ def quantize_tokens(tokens, codebook, chunk=4096):
     return labels.reshape(tokens.shape[:-1])
 
 
+def fit_kmeans(X, k=1024, iters=25, seed=0, device="cuda",
+               chunk_tokens=4096, log_fn=None):
+    """Simple full-batch Lloyd k-means on X [M,D] float32 on device."""
+    from time import time
+    t0 = time()
+    m, d = X.shape
+    k = min(k, m)
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    init_idx = torch.randperm(m, generator=g)[:k].to(device)
+    centroids = X[init_idx].clone()
+    cb_norm = (centroids * centroids).sum(dim=1)
+    assign = torch.empty(m, dtype=torch.long, device=device)
+    for it in range(iters):
+        for s in range(0, m, chunk_tokens):
+            xb = X[s:s + chunk_tokens]
+            xb_norm = (xb * xb).sum(dim=1, keepdim=True)
+            dist = xb_norm + cb_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T)
+            assign[s:s + chunk_tokens] = dist.argmin(dim=1)
+        counts = torch.bincount(assign, minlength=k)
+        sums = torch.zeros_like(centroids)
+        sums.index_add_(0, assign, X)
+        nonempty = counts > 0
+        new_c = centroids.clone()
+        new_c[nonempty] = sums[nonempty] / counts[nonempty].unsqueeze(1)
+        if (~nonempty).any():
+            ridx = torch.randint(0, m, ((~nonempty).sum().item(),), device=device)
+            new_c[~nonempty] = X[ridx]
+        shift = float((new_c - centroids).norm(dim=1).mean().item())
+        centroids = new_c
+        cb_norm = (centroids * centroids).sum(dim=1)
+        if log_fn is not None and (it == 0 or (it + 1) % 5 == 0 or it == iters - 1):
+            log_fn(f"kmeans K={k} iter {it+1}/{iters} shift={shift:.5f} "
+                   f"empty={(~nonempty).sum().item()} elapsed={time()-t0:.1f}s")
+    mse_sum = 0.0
+    n_eval = min(m, 262144)
+    for s in range(0, n_eval, chunk_tokens):
+        xb = X[s:s + chunk_tokens]
+        xb_norm = (xb * xb).sum(dim=1, keepdim=True)
+        dist = xb_norm + cb_norm.unsqueeze(0) - 2.0 * (xb @ centroids.T)
+        idx = dist.argmin(dim=1)
+        mse_sum += float(((xb - centroids[idx]) ** 2).mean(dim=1).sum().item())
+    recon_mse = mse_sum / n_eval
+    token_var = float(X[:n_eval].var(dim=0).mean().item())
+    return centroids.detach().cpu().float(), dict(
+        k=int(k), dim=int(d), tokens=int(m), recon_mse=recon_mse,
+        token_var=token_var, recon_rel=recon_mse / max(token_var, 1e-12))
+
+
 def entropy_from_logits(logits):
     probs = F.softmax(logits.float(), dim=-1)
     logp = F.log_softmax(logits.float(), dim=-1)
