@@ -52,7 +52,7 @@ class SamplesQueue(torch.nn.Module):
             topk_dists, _ = torch.topk(dists, k=k_val, dim=1, largest=False)
             return topk_dists
 
-        compiled_fn = torch.compile(compute_chunk_topk, mode='max-autotune', dynamic=True)
+        compiled_fn = compute_chunk_topk  # local patch: eager (avoid torch.compile env mismatch)
 
         topk_results = torch.empty(query_data.shape[0], k, dtype=query_data.dtype, device=query_data.device)
         for i in range(0, query_data.shape[0], chunk_size):
@@ -117,7 +117,7 @@ class SamplesKMeans:
             distances = q_norm + c_norm - 2 * dot_product
             return torch.argmin(distances, dim=1)
 
-        compiled_kernel = torch.compile(compute_batch_assignment, mode='max-autotune', dynamic=True)
+        compiled_kernel = compute_batch_assignment  # local patch: eager (avoid torch.compile env mismatch)
 
         for i in range(0, n_samples, self.batch_size):
             end = min(i + self.batch_size, n_samples)
