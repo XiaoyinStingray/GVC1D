@@ -118,7 +118,7 @@ class CodebookSetPredictor(nn.Module):
     def init_from_decoder(self, slot_pos, mask_token):
         with torch.no_grad():
             self.slot_pos.copy_(slot_pos.detach().float())
-            self.mask_token.copy_(mask_token.detach().float())
+            self.mask_token.copy_(mask_token.detach().float().reshape(-1))
 
     def build_slot_tokens(self, codebook, labels=None, revealed_mask=None,
                           slot_tokens=None):
