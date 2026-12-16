@@ -45,7 +45,7 @@ from mask_replace.finetune_big import (
 )
 from mask_replace.ar_model import (
     load_codebook, quantize_tokens, entropy_from_logits, bits_from_logits,
-    CodebookSetPredictor, build_predictor_inputs,
+    CodebookSetPredictor, build_predictor_inputs, rollout_set_by_set,
 )
 
 
@@ -196,6 +196,60 @@ def eval_quantized_replacement(args, model, metric, decoder, codebook, predictor
     return rows
 
 
+def eval_set_by_set(args, model, metric, decoder, codebook, predictor, items, rec,
+                    probe_name, n_steps, k_values, max_items=8):
+    if not items or n_steps <= 0:
+        return []
+    device = args.device
+    predictor.eval()
+    grid = decoder.grid_size
+    n_slots = grid * grid
+    pos = decoder.positional_embedding[1:1 + n_slots].detach().float()
+    dec_dtype = next(decoder.parameters()).dtype
+    items = items[:max_items]
+    rows = []
+    with torch.no_grad():
+        for i, item in enumerate(items):
+            labels = item["ar_labels"].unsqueeze(0).to(device)
+            latent, cond_x = build_predictor_inputs(decoder, item, device)
+            item_dec = cast_item_for_decoder(item, dec_dtype, device)
+            for kv in k_values:
+                if kv < 0 or kv > n_steps:
+                    continue
+                cur, revealed, bits, step_recs = rollout_set_by_set(
+                    predictor, latent, cond_x, codebook, labels,
+                    n_steps=n_steps, k_transmit=kv)
+                for sr in step_recs:
+                    rec.add(probe=probe_name + "_step", item=i, k_transmit=kv, **sr)
+                repl = (codebook.to(device=device, dtype=torch.float32)[cur]
+                        + pos.unsqueeze(0)).to(dtype=dec_dtype)
+
+                def tf(mask_in, repl=repl):
+                    return repl.to(dtype=mask_in.dtype)
+
+                pred, _ = decode_with_mask_transform(model, item_dec, device, tf)
+                m = compute_metrics(metric, item["target"], pred)
+                acc = (cur == labels).float().mean().item()
+                n_trans = sum(sum(sr["n_filled"]) for sr in step_recs
+                              if sr["action"] == "transmit_hard")
+                row = dict(probe=probe_name, item=i, n_steps=n_steps,
+                           k_transmit=int(kv), transmitted_tokens=int(n_trans),
+                           bits_total=float(bits.mean().item()),
+                           bits_per_transmitted=(float(bits.mean().item()) / max(1, n_trans)),
+                           token_acc=acc, lpips=m["lpips"], dists=m["dists"],
+                           psnr=m["psnr"], msssim=m["msssim"])
+                base = item.get("baseline_metrics", None)
+                if base is not None:
+                    row.update(lpips_before=base["lpips"], dists_before=base["dists"],
+                               psnr_before=base["psnr"], msssim_before=base["msssim"])
+                rec.add(**row)
+                rows.append(row)
+                log(f"{probe_name} K={kv}/{n_steps} bits={row['bits_total']:.1f} "
+                    f"trans={n_trans} tok_acc={acc:.3f} lpips={m['lpips']:.5f} "
+                    f"dists={m['dists']:.5f}")
+    return rows
+
+
 def aggregate_rows(rows):
     out = []
     keys = sorted(set((r["probe"], r["select_mode"], r["item"], r["p"]) for r in rows))
@@ -244,6 +298,9 @@ def main():
                    default=["random", "hard_entropy", "easy_entropy", "hard_nll"])
     p.add_argument("--val_eval_items", type=int, default=64)
     p.add_argument("--val_stats_items", type=int, default=64)
+    p.add_argument("--eval_set_steps", type=int, default=0)
+    p.add_argument("--eval_set_k", nargs="+", type=int, default=[0, 4, 8])
+    p.add_argument("--eval_set_items", type=int, default=8)
     p.add_argument("--eval_at_milestones", type=int, default=1)
     p.add_argument("--eval_dataset", default="HEVC_B")
     p.add_argument("--eval_clips", nargs="+", default=["0-4"])
@@ -289,6 +346,7 @@ def main():
 
     rec = Recorder(out_root, "ar_predictor", args.tag)
     all_eval_rows = []
+    all_set_rows = []
     try:
         train_files, val_files = collect_files(args)
         train_items = build_items_from_files(args, train_files, model, dlf, metric,
@@ -397,12 +455,19 @@ def main():
                         rec, f"val_quant_step{step}", args.eval_modes,
                         args.eval_p, max_items=args.val_eval_items)
                     all_eval_rows.extend(rows)
+                    if args.eval_set_steps > 0:
+                        set_rows = eval_set_by_set(
+                            args, model, metric, decoder, codebook, predictor, val_items,
+                            rec, f"val_set_step{step}", args.eval_set_steps,
+                            args.eval_set_k, max_items=args.eval_set_items)
+                        all_set_rows.extend(set_rows)
                     predictor.train()
 
         ga_module._HAS_FLASH_ATTN = old_flash
         sp = out_root / "results" / f"ar_{args.tag}.summary.json"
         with open(sp, "w", encoding="utf-8") as f:
-            json.dump(dict(args=vars(args), eval_rows=aggregate_rows(all_eval_rows)),
+            json.dump(dict(args=vars(args), eval_rows=aggregate_rows(all_eval_rows),
+                           set_rows=all_set_rows),
                       f, indent=2, ensure_ascii=False, default=str)
         log(f"summary -> {sp}")
     finally:

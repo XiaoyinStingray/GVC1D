@@ -170,3 +170,98 @@ def build_predictor_inputs(decoder, item, device):
     cond_x = decoder.apply_feature_adaptor(cond, item["fa_idx"], item["stack_shape"])
     cond_x = cond_x.to(device=device, dtype=torch.float32)
     return latent.float(), cond_x.float()
+
+
+def _select_topk_per_row(scores, allowed, k_rows):
+    """For each row select up to k_rows[row] highest-score allowed positions."""
+    n, l = scores.shape
+    sel = torch.zeros_like(scores, dtype=torch.bool)
+    for i in range(n):
+        allowed_idx = torch.nonzero(allowed[i], as_tuple=False).reshape(-1)
+        k = int(min(k_rows[i], allowed_idx.numel()))
+        if k <= 0:
+            continue
+        vals = scores[i, allowed_idx]
+        top = torch.topk(vals, k, largest=True, sorted=False).indices
+        pick = allowed_idx[top]
+        sel[i, pick] = True
+    return sel
+
+
+@torch.no_grad()
+def rollout_set_by_set(predictor, latent, cond_x, codebook, gt_labels,
+                       n_steps=8, k_transmit=0):
+    """Set-by-set dynamic fill rollout.
+
+    At each step all unrevealed slots get predictor distributions:
+      - step < k_transmit: pick hardest (highest entropy) unrevealed slots,
+        transmit their TRUE codebook labels, accumulate probability-coded bits;
+      - step >= k_transmit: pick easiest/most confident (lowest entropy/highest
+        max-prob) unrevealed slots, fill with argmax prediction (no bits).
+    Both criteria are deterministic from shared context/predictions -> no
+    position side info needed.
+
+    Returns (filled_labels [N,L], revealed_all bool, bits [N], step_records).
+    """
+    device = latent.device
+    predictor.eval()
+    if latent.shape[0] != 1:
+        # keep simple general loop via recursion per sample
+        outs = []
+        for i in range(latent.shape[0]):
+            lab_i = gt_labels[i:i + 1]
+            cur, rev, bits, recs = rollout_set_by_set(
+                predictor, latent[i:i + 1], cond_x[i:i + 1], codebook,
+                lab_i, n_steps=n_steps, k_transmit=k_transmit)
+            outs.append((cur, rev, bits, recs))
+        cur = torch.cat([x[0] for x in outs], dim=0)
+        rev = torch.cat([x[1] for x in outs], dim=0)
+        bits = torch.cat([x[2] for x in outs], dim=0)
+        recs = [r for x in outs for r in x[3]]
+        return cur, rev, bits, recs
+
+    n, n_slots = gt_labels.shape
+    cur_labels = torch.zeros_like(gt_labels)
+    revealed = torch.zeros(n, n_slots, dtype=torch.bool, device=device)
+    total_bits = torch.zeros(n, dtype=torch.float32, device=device)
+    step_records = []
+    steps_left = n_steps
+    for t in range(n_steps):
+        remaining = ~revealed
+        rem_count = remaining.sum(dim=-1)
+        if int(rem_count.max().item()) == 0:
+            break
+        logits = predictor(latent, cond_x, codebook,
+                           labels=cur_labels, revealed_mask=revealed)
+        probs = F.softmax(logits.float(), dim=-1)
+        ent = entropy_from_logits(logits)
+        k_rows = torch.clamp(
+            torch.ceil(rem_count.float() / max(1, steps_left)).long(), min=1)
+        if t < k_transmit:
+            action = "transmit_hard"
+            score = ent.masked_fill(~remaining, -1e9)
+            sel = _select_topk_per_row(score, remaining, k_rows)
+            step_bits = bits_from_logits(logits, gt_labels)
+            for i in range(n):
+                m = sel[i]
+                if m.any():
+                    total_bits[i] += step_bits[i, m].sum()
+            cur_labels = torch.where(sel, gt_labels, cur_labels)
+            revealed = revealed | sel
+            rec = dict(step=t, action=action, n_filled=sel.sum(dim=1).tolist(),
+                       bits=total_bits.detach().cpu().tolist())
+        else:
+            action = "generate_easy"
+            conf = probs.max(dim=-1).values
+            # lowest entropy = highest -entropy / confidence; choose best
+            score = (-ent).masked_fill(~remaining, -1e9)
+            sel = _select_topk_per_row(score, remaining, k_rows)
+            pred = logits.argmax(dim=-1)
+            cur_labels = torch.where(sel, pred, cur_labels)
+            revealed = revealed | sel
+            rec = dict(step=t, action=action, n_filled=sel.sum(dim=1).tolist(),
+                       bits=total_bits.detach().cpu().tolist())
+        step_records.append(rec)
+        steps_left -= 1
+    return cur_labels, revealed, total_bits, step_records
+
