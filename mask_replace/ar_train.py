@@ -427,6 +427,7 @@ def main():
     p.add_argument("--stage0_only", type=int, default=0)
     p.add_argument("--stage0_codebooks", nargs="*", default=[])
     p.add_argument("--stage2_steps", type=int, default=0)
+    p.add_argument("--stage2_lr", type=float, default=1e-4)
     p.add_argument("--stage2_warmup_steps", type=int, default=200)
     p.add_argument("--stage2_set_steps", type=int, default=8)
     p.add_argument("--stage2_k_min", type=int, default=0)
@@ -661,7 +662,7 @@ def main():
         # ---------------- Stage 2: set-by-set rollout training ----------------
         if args.stage2_steps > 0:
             predictor.train()
-            opt2 = torch.optim.AdamW(predictor.parameters(), lr=args.lr,
+            opt2 = torch.optim.AdamW(predictor.parameters(), lr=args.stage2_lr,
                                      weight_decay=args.weight_decay)
             sched2 = torch.optim.lr_scheduler.LambdaLR(
                 opt2, make_lr_lambda(args.stage2_steps, args.stage2_warmup_steps))
