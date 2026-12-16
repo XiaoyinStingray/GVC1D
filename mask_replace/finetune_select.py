@@ -486,11 +486,17 @@ def main():
         old_flash = ga_module._HAS_FLASH_ATTN
         ga_module._HAS_FLASH_ATTN = False
 
+        n_slots_total = grid * grid
+
         def sample_p(stage):
             if stage == 1:
                 if random.random() < args.stage1_p_zero_prob:
                     return 0.0
-                return random.uniform(args.stage1_p_min, args.p_max)
+                p_val = random.uniform(args.stage1_p_min, args.p_max)
+                # stage1 has frozen decoder: keep 1 <= k <= L-1 so the STE
+                # gate always carries a gradient to the scorer.
+                k = max(1, min(n_slots_total - 1, int(round(p_val * n_slots_total))))
+                return float(k) / float(n_slots_total)
             if random.random() < args.p_zero_prob:
                 return 0.0
             return random.uniform(args.p_min, args.p_max)
@@ -530,6 +536,10 @@ def main():
                     noise_mult = 0.0
                 loss, stats = train_step(args, model, metric, it, adapter, scorer,
                                          p_frac, noise_mult)
+                if not loss.requires_grad:
+                    log(f"WARN stage1 step {step}: loss has no grad p={p_frac:.4f}, skip")
+                    opt.zero_grad(set_to_none=True)
+                    continue
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 gn_s = float(torch.nn.utils.clip_grad_norm_(list(scorer.parameters()), 1.0).item())
@@ -589,6 +599,10 @@ def main():
                 p_frac = sample_p(2)
                 loss, stats = train_step(args, model, metric, it, adapter, scorer,
                                          p_frac, 0.0)
+                if not loss.requires_grad:
+                    log(f"WARN stage2 step {step}: loss has no grad p={p_frac:.4f}, skip")
+                    opt.zero_grad(set_to_none=True)
+                    continue
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
 
