@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Stage 0c: adapt decoder to a frozen VP-VAE codebook.
+
+Uses the non-collapsed VP-VAE codebook (raw centroids E + frozen P/Q projections)
+and a decoder checkpoint from VP-VAE; freezes adapter/P/Q/codebook and trains
+only the decoder on actual quantized codebook tokens with progressive set-by-set
+mask replacement. No online codebook update -> no collapse risk.
+"""
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from omegaconf import OmegaConf
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+os.chdir(ROOT)
+
+from modeling.GVC1D import GVC1D
+from modeling.modules import global_attention as ga_module
+from evaluator import VideoMetric_test
+
+from mask_replace.run import (
+    DEFAULT_CKPT, DEFAULT_OUT, log, Recorder, compute_metrics, opt_loss,
+    decode_with_mask_transform, make_selection,
+)
+from mask_replace.finetune import load_dlf
+from mask_replace.finetune_big import (
+    MaskAdapter, collect_files, build_items_from_files, cast_item_for_decoder,
+)
+from mask_replace.ar_model import (
+    load_codebook, quantize_tokens, VQEncoderProj, VQDecoderProj,
+)
+from mask_replace.ar_vp import sample_progressive_mask
+
+
+def eval_adapt(args, model, metric, decoder, adapter, proj_enc, proj_dec,
+               raw_codebook, val_items, rec, probe_name, p_values, max_items=64):
+    if not val_items:
+        return []
+    device = args.device
+    grid = decoder.grid_size
+    n_slots = grid * grid
+    pos = decoder.positional_embedding[1:1 + n_slots].detach().float()
+    dec_dtype = next(decoder.parameters()).dtype
+    items = val_items[:max_items]
+    rows = []
+    with torch.no_grad():
+        for i, item in enumerate(items):
+            item_dec = cast_item_for_decoder(item, dec_dtype, device)
+            enc = item["enc_tokens"].to(device=device, dtype=torch.float32)
+            x_tok = adapter(enc)
+            z_tok = proj_enc(x_tok)
+            labels = quantize_tokens(z_tok, raw_codebook)
+            q_dec = proj_dec(raw_codebook[labels])
+            tok_mse = float(((x_tok - q_dec) ** 2).mean().item())
+            xt_flat = x_tok.reshape(-1, x_tok.shape[-1])
+            tok_var = float(xt_flat.var(dim=0).mean().item()) + 1e-12
+            z_mse = float(((z_tok - raw_codebook[labels]) ** 2).mean().item())
+            z_flat = z_tok.reshape(-1, z_tok.shape[-1])
+            z_var = float(z_flat.var(dim=0).mean().item()) + 1e-12
+            counts = torch.bincount(labels.reshape(-1),
+                                    minlength=raw_codebook.shape[0]).float()
+            active = int((counts > 0).sum().item())
+            p_nz = counts[counts > 0]
+            p_nz = p_nz / p_nz.sum().clamp_min(1.0)
+            ppl = float(torch.exp(-(p_nz * p_nz.log()).sum()).item())
+            repl = (q_dec + pos.unsqueeze(0)).to(dtype=dec_dtype)
+            base = item.get("baseline_metrics", None)
+            for pval in p_values:
+                if pval <= 0.0:
+                    pred, _ = decoder(
+                        item_dec["z"], item_dec["cond"], fa_idx=item_dec["fa_idx"],
+                        long_term_feature=item_dec.get("long_term_feature", None),
+                        stack_shape=item_dec["stack_shape"],
+                    )
+                else:
+                    sel = make_selection(1, grid, pval, seed=args.seed + 1000 + i).to(device)
+
+                    def tf(mask_in, sel=sel, repl=repl):
+                        return torch.where(sel.unsqueeze(-1),
+                                           repl.to(dtype=mask_in.dtype), mask_in)
+
+                    pred, _ = decode_with_mask_transform(model, item_dec, device, tf)
+                m = compute_metrics(metric, item["target"], pred)
+                row = dict(probe=probe_name, variant="quantized", item=i, p=float(pval),
+                           lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
+                           msssim=m["msssim"], tok_rel=tok_mse / tok_var,
+                           z_rel=z_mse / z_var, active=active, ppl=ppl)
+                if base is not None:
+                    row.update(lpips_before=base["lpips"], dists_before=base["dists"],
+                               psnr_before=base["psnr"], msssim_before=base["msssim"])
+                rec.add(**row)
+                rows.append(row)
+            cont = (x_tok + pos.unsqueeze(0)).to(dtype=dec_dtype)
+
+            def tf_cont(mask_in, cont=cont):
+                return cont.to(dtype=mask_in.dtype)
+
+            pred, _ = decode_with_mask_transform(model, item_dec, device, tf_cont)
+            m = compute_metrics(metric, item["target"], pred)
+            row = dict(probe=probe_name, variant="continuous_p1", item=i, p=1.0,
+                       lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
+                       msssim=m["msssim"], tok_rel=0.0, z_rel=0.0,
+                       active=active, ppl=ppl)
+            if base is not None:
+                row.update(lpips_before=base["lpips"], dists_before=base["dists"],
+                           psnr_before=base["psnr"], msssim_before=base["msssim"])
+            rec.add(**row)
+            rows.append(row)
+    for variant in ("quantized", "continuous_p1"):
+        for pval in ([1.0] if variant == "continuous_p1"
+                     else [float(v) for v in p_values]):
+            sub = [r for r in rows if r["variant"] == variant and r["p"] == pval]
+            if sub:
+                log(f"{probe_name} {variant} p={pval:.4f} n={len(sub)} "
+                    f"lpips={np.mean([r['lpips'] for r in sub]):.5f} "
+                    f"dists={np.mean([r['dists'] for r in sub]):.5f} "
+                    f"tok_rel={np.mean([r.get('tok_rel', 0) for r in sub]):.4f} "
+                    f"z_rel={np.mean([r.get('z_rel', 0) for r in sub]):.4f} "
+                    f"act={np.mean([r.get('active', 0) for r in sub]):.0f} "
+                    f"ppl={np.mean([r.get('ppl', 0) for r in sub]):.0f}")
+    return rows
+
+
+def aggregate_rows(rows):
+    out = []
+    keys = sorted(set((r["probe"], r["variant"], r["item"], r["p"]) for r in rows))
+    for probe, variant, item, pval in keys:
+        sub = [r for r in rows if r["probe"] == probe and r["variant"] == variant
+               and r["item"] == item and r["p"] == pval]
+        out.append(dict(probe=probe, variant=variant, item=item, p=pval, n=len(sub),
+                        lpips=float(np.mean([r["lpips"] for r in sub])),
+                        dists=float(np.mean([r["dists"] for r in sub])),
+                        psnr=float(np.mean([r["psnr"] for r in sub])),
+                        msssim=float(np.mean([r["msssim"] for r in sub])),
+                        tok_rel=float(np.mean([r.get("tok_rel", 0) for r in sub])),
+                        z_rel=float(np.mean([r.get("z_rel", 0) for r in sub])),
+                        active=float(np.mean([r.get("active", 0) for r in sub])),
+                        ppl=float(np.mean([r.get("ppl", 0) for r in sub]))))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--out_root", default=DEFAULT_OUT)
+    p.add_argument("--ckpt_root", default=DEFAULT_CKPT)
+    p.add_argument("--gpu", type=int, default=0)
+    p.add_argument("--tag", default="adapt_" + time.strftime("%Y%m%d_%H%M%S"))
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--init_ckpt",
+                   default="/gdata1/zhaojy/exp/ProjectGVC1D/mask_replace/ar/vp_ar_29016_step5000.pt")
+    p.add_argument("--codebook",
+                   default="/gdata1/zhaojy/exp/ProjectGVC1D/mask_replace/ar/codebook_vp_k4096_d16_ar_29016.pt")
+    p.add_argument("--train_part_dir", default="/gdata1/zhaojy/datasets/progvc720/part_0001")
+    p.add_argument("--train_extra_parts", nargs="*", default=[])
+    p.add_argument("--train_clips", type=int, default=2048)
+    p.add_argument("--val_clips", type=int, default=64)
+    p.add_argument("--train_frames", type=int, default=4)
+    p.add_argument("--train_crop", type=int, default=256)
+    p.add_argument("--train_qps", nargs="+", type=int, default=[0, 2, 4, 7])
+    p.add_argument("--steps", type=int, default=10000)
+    p.add_argument("--warmup_steps", type=int, default=200)
+    p.add_argument("--lr_decoder", type=float, default=1e-5)
+    p.add_argument("--weight_decay", type=float, default=1e-4)
+    p.add_argument("--vq_set_steps", type=int, default=8)
+    p.add_argument("--vq_p0_prob", type=float, default=0.10)
+    p.add_argument("--vq_p1_prob", type=float, default=0.35)
+    p.add_argument("--loss", default="lpips_dists", choices=["lpips_dists", "mse"])
+    p.add_argument("--log_every", type=int, default=100)
+    p.add_argument("--eval_p", nargs="+", type=float,
+                   default=[0.0, 0.0625, 0.125, 0.25, 0.5, 1.0])
+    p.add_argument("--val_eval_items", type=int, default=64)
+    p.add_argument("--eval_at_milestones", type=int, default=1)
+    args = p.parse_args()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA not available")
+    args.device = torch.device(f"cuda:{args.gpu}")
+    torch.cuda.set_device(args.device)
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    log(f"args: {vars(args)}")
+
+    out_root = Path(args.out_root)
+    (out_root / "results").mkdir(parents=True, exist_ok=True)
+    (out_root / "logs").mkdir(parents=True, exist_ok=True)
+    (out_root / "ar").mkdir(parents=True, exist_ok=True)
+
+    cfg = OmegaConf.load(Path(args.ckpt_root) / "32x16" / "config.yaml")
+    model = GVC1D(cfg)
+    model.load_pretrained_weight(str(Path(args.ckpt_root) / "32x16" / "pytorch_model.bin"))
+    model = model.to(args.device).eval().half()
+    for q in model.parameters():
+        q.requires_grad_(False)
+    metric = VideoMetric_test().to(args.device).eval()
+    for q in metric.parameters():
+        q.requires_grad_(False)
+    dlf = load_dlf(args.ckpt_root, args.device)
+    log("GVC1D + metric + DLF loaded")
+
+    codebook, cb_meta = load_codebook(args.codebook, args.device)
+    proj = cb_meta["projection"]
+    raw = cb_meta["raw_centroids"].to(args.device, dtype=torch.float32)
+    if proj.get("type") != "mlp_res":
+        raise RuntimeError(f"expected mlp_res projection, got {proj.get('type')}")
+    in_dim = int(proj["in_dim"])
+    vq_dim = int(proj["vq_dim"])
+    hidden = int(proj.get("hidden", 1024))
+    proj_enc = VQEncoderProj(in_dim, vq_dim, hidden).to(args.device).float()
+    proj_dec = VQDecoderProj(vq_dim, in_dim, hidden).to(args.device).float()
+    proj_enc.load_state_dict(proj["enc_state_dict"], strict=True)
+    proj_dec.load_state_dict(proj["dec_state_dict"], strict=True)
+    for q in list(proj_enc.parameters()) + list(proj_dec.parameters()):
+        q.requires_grad_(False)
+    raw.requires_grad_(False)
+    log(f"frozen codebook loaded: {args.codebook} K={raw.shape[0]} d={raw.shape[1]} "
+        f"projection hidden={hidden}")
+
+    rec = Recorder(out_root, "ar_adapt", args.tag)
+    all_eval_rows = []
+    try:
+        train_files, val_files = collect_files(args)
+        train_items = build_items_from_files(args, train_files, model, dlf, metric,
+                                             args.device, "train", rec)
+        val_items = (build_items_from_files(args, val_files, model, dlf, metric,
+                                            args.device, "val", rec) if val_files else [])
+        log("freeing DLF from GPU")
+        dlf = dlf.to("cpu")
+        del dlf
+        torch.cuda.empty_cache()
+
+        decoder = model.decoder
+        ckpt = torch.load(args.init_ckpt, map_location="cpu")
+        decoder.float()
+        decoder.load_state_dict(ckpt["decoder_state_dict"], strict=True)
+        ca = ckpt.get("args", {}) if isinstance(ckpt.get("args", {}), dict) else {}
+        adapter = MaskAdapter(
+            in_dim=768, out_dim=decoder.width,
+            hidden=int(ca.get("adapter_hidden", 2048)),
+            grid=decoder.grid_size,
+            use_conv=bool(ca.get("adapter_conv", 1)),
+        ).to(args.device).float()
+        adapter.load_state_dict(ckpt["adapter_state_dict"], strict=True)
+        for q in adapter.parameters():
+            q.requires_grad_(False)
+        log(f"loaded decoder+adapter from {args.init_ckpt} (step={ckpt.get('step', '?')})")
+        old_flash = ga_module._HAS_FLASH_ATTN
+        ga_module._HAS_FLASH_ATTN = False
+
+        decoder.requires_grad_(True)
+        opt = torch.optim.AdamW([{"params": decoder.parameters(), "lr": args.lr_decoder}],
+                                weight_decay=args.weight_decay)
+
+        def lr_lambda(step):
+            if step < args.warmup_steps:
+                return float(step + 1) / float(max(1, args.warmup_steps))
+            prog = float(step - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
+            return 0.5 * (1.0 + math.cos(math.pi * min(max(prog, 0.0), 1.0)))
+
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+        milestones = sorted(set([max(1, args.steps // 4),
+                                 max(1, args.steps // 2), args.steps]))
+        log(f"adapt train start steps={args.steps} milestones={milestones} "
+            f"N_train={len(train_items)} N_val={len(val_items)} p0={args.vq_p0_prob} "
+            f"p1={args.vq_p1_prob} set_steps={args.vq_set_steps}")
+
+        loss_hist = []
+        t0 = time.time()
+        grid = decoder.grid_size
+        n_slots = grid * grid
+        for step in range(1, args.steps + 1):
+            it = random.choice(train_items)
+            enc = it["enc_tokens"].to(args.device, dtype=torch.float32)
+            with torch.no_grad():
+                x_tok = adapter(enc)
+                z_tok = proj_enc(x_tok)
+                labels = quantize_tokens(z_tok, raw)
+                q_dec = proj_dec(raw[labels])
+            tok_mse = float(((x_tok - q_dec) ** 2).mean().item())
+            xt_flat = x_tok.reshape(-1, x_tok.shape[-1])
+            tok_var = float(xt_flat.var(dim=0).mean().item()) + 1e-12
+            z_mse = float(((z_tok - raw[labels]) ** 2).mean().item())
+            z_flat = z_tok.reshape(-1, z_tok.shape[-1])
+            z_var = float(z_flat.var(dim=0).mean().item()) + 1e-12
+
+            sel_cpu, t_set, k_rep = sample_progressive_mask(args, n_slots, step)
+            sel = sel_cpu.to(args.device).unsqueeze(-1)
+            pos_live = decoder.positional_embedding[1:1 + n_slots]
+            repl = (q_dec + pos_live.unsqueeze(0)).to(dtype=torch.float32)
+            z = it["z"].to(args.device).float()
+            cond = {k: (v.to(args.device).float() if torch.is_tensor(v) else v)
+                    for k, v in it["cond"].items()}
+            ltf = it["long_term_feature"]
+            ltf = ltf.to(args.device).float() if torch.is_tensor(ltf) else None
+
+            def pre_hook(mod, xargs, sel=sel, repl=repl):
+                x = xargs[0]
+                mask_in = x[:, 1:1 + n_slots]
+                new_mask = torch.where(sel, repl.to(dtype=mask_in.dtype), mask_in)
+                return (torch.cat([x[:, :1], new_mask, x[:, 1 + n_slots:]], dim=1),)
+
+            handle = decoder.ln_pre.register_forward_pre_hook(pre_hook)
+            try:
+                pred, _ = decoder(z, cond, fa_idx=it["fa_idx"],
+                                  long_term_feature=ltf, stack_shape=it["stack_shape"])
+            finally:
+                handle.remove()
+            loss = opt_loss(metric, it["target"], pred, args.loss)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = float(torch.nn.utils.clip_grad_norm_(decoder.parameters(), 1.0).item())
+            opt.step()
+            sched.step()
+            lv = float(loss.detach().item())
+            loss_hist.append(lv)
+            if step == 1 or step % args.log_every == 0 or step == args.steps or step in milestones:
+                recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
+                mem = torch.cuda.max_memory_allocated(args.device) / 1e9
+                log(f"ad step {step}/{args.steps} loss={lv:.4f} "
+                    f"avg{min(args.log_every, step)}={recent:.4f} "
+                    f"tok_rel={tok_mse/tok_var:.4f} z_rel={z_mse/z_var:.4f} "
+                    f"set={t_set}/{args.vq_set_steps} frac={k_rep/n_slots:.3f} "
+                    f"lr={opt.param_groups[0]['lr']:.2e} gd={gn:.2f} mem={mem:.2f}G "
+                    f"elapsed={time.time()-t0:.1f}s")
+                rec.add(probe="adapt_step", step=step, loss=lv, loss_avg=recent,
+                        tok_rel=tok_mse / tok_var, z_rel=z_mse / z_var,
+                        set_step=int(t_set), replaced_frac=k_rep / n_slots,
+                        lr=opt.param_groups[0]["lr"], grad=gn,
+                        mem_gb=mem, elapsed_s=time.time() - t0)
+            if step in milestones:
+                if args.eval_at_milestones and val_items:
+                    rows = eval_adapt(args, model, metric, decoder, adapter,
+                                      proj_enc, proj_dec, raw, val_items, rec,
+                                      f"ad_val_step{step}", args.eval_p,
+                                      max_items=args.val_eval_items)
+                    all_eval_rows.extend(rows)
+                    decoder.train()
+                ckpt_path = out_root / "ar" / f"adapt_{args.tag}_step{step}.pt"
+                torch.save(dict(
+                    step=step,
+                    decoder_state_dict={k: v.detach().cpu() for k, v in decoder.state_dict().items()},
+                    adapter_state_dict={k: v.detach().cpu() for k, v in adapter.state_dict().items()},
+                    args=vars(args), codebook=args.codebook,
+                ), ckpt_path)
+                log(f"ad milestone ckpt saved {ckpt_path}")
+                rec.add(probe="milestone_ckpt", step=step, path=str(ckpt_path))
+
+        sp = out_root / "results" / f"ar_adapt_{args.tag}.summary.json"
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump(dict(args=vars(args), eval_rows=aggregate_rows(all_eval_rows)),
+                      f, indent=2, ensure_ascii=False, default=str)
+        log(f"summary -> {sp}")
+        ga_module._HAS_FLASH_ATTN = old_flash
+    finally:
+        rec.close()
+    log("AR ADAPT TRAIN DONE")
+
+
+if __name__ == "__main__":
+    main()
