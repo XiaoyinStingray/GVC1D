@@ -21,8 +21,7 @@ cd "$REPO"
   --train_clips "${ARQ_TRAIN_CLIPS:-2048}" --val_clips "${ARQ_VAL_CLIPS:-64}" \
   --steps "${ARQ_STEPS:-20000}" --warmup_steps "${ARQ_WARMUP:-200}" \
   --lr_decoder "${ARQ_LR_DECODER:-1e-5}" \
-  --lr_adapter "${ARQ_LR_ADAPTER:-2e-4}" \
-  --lr_codebook "${ARQ_LR_CODEBOOK:-2e-4}" \
+  --lr_adapter "${ARQ_LR_ADAPTER:-5e-5}" \
   --codebook_size "${ARQ_CODEBOOK_SIZE:-4096}" \
   --build_init_codebook 1 --codebook_prefix vqinit_k \
   --codebook_train_items "${ARQ_CB_TRAIN_ITEMS:-1024}" \
@@ -30,7 +29,10 @@ cd "$REPO"
   --codebook_kmeans_iters "${ARQ_CB_ITERS:-25}" \
   --vq_set_steps "${ARQ_SET_STEPS:-8}" \
   --vq_p0_prob "${ARQ_P0:-0.15}" --vq_p1_prob "${ARQ_P1:-0.25}" \
-  --vq_codebook_weight "${ARQ_CB_W:-0.1}" --vq_commit_weight "${ARQ_CM_W:-0.025}" \
+  --vq_codebook_weight "${ARQ_CB_W:-0.0}" --vq_commit_weight "${ARQ_CM_W:-0.25}" \
+  --ema_decay "${ARQ_EMA_DECAY:-0.9}" \
+  --dead_revive_interval "${ARQ_DEAD_INTERVAL:-200}" \
+  --dead_window_steps "${ARQ_DEAD_WINDOW:-1000}" \
   --log_every "${ARQ_LOG_EVERY:-100}" \
   --eval_p 0 0.0625 0.125 0.25 0.5 1.0 \
   --val_eval_items "${ARQ_VAL_EVAL_ITEMS:-64}" \

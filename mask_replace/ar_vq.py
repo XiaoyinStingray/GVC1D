@@ -202,11 +202,13 @@ def main():
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--lr_decoder", type=float, default=1e-5)
-    p.add_argument("--lr_adapter", type=float, default=2e-4)
-    p.add_argument("--lr_codebook", type=float, default=2e-4)
+    p.add_argument("--lr_adapter", type=float, default=5e-5)
     p.add_argument("--weight_decay", type=float, default=1e-4)
-    p.add_argument("--vq_codebook_weight", type=float, default=0.1)
-    p.add_argument("--vq_commit_weight", type=float, default=0.025)
+    p.add_argument("--vq_codebook_weight", type=float, default=0.0)
+    p.add_argument("--vq_commit_weight", type=float, default=0.25)
+    p.add_argument("--ema_decay", type=float, default=0.9)
+    p.add_argument("--dead_revive_interval", type=int, default=200)
+    p.add_argument("--dead_window_steps", type=int, default=1000)
     p.add_argument("--vq_set_steps", type=int, default=8)
     p.add_argument("--vq_p0_prob", type=float, default=0.15)
     p.add_argument("--vq_p1_prob", type=float, default=0.25)
@@ -290,16 +292,18 @@ def main():
                 log(f"built k-means init codebook {cb_path} K={codebook_init.shape[0]}")
             else:
                 raise FileNotFoundError("no init codebook; pass --init_codebook or --build_init_codebook 1")
-        codebook = nn.Parameter(codebook_init.to(args.device).float().clone())
+        codebook = nn.Parameter(
+            codebook_init.to(args.device).float().clone(), requires_grad=False)
+        ema_last_used = torch.zeros(codebook.shape[0], dtype=torch.long,
+                                    device=args.device)
+        total_revived = 0
 
         decoder.requires_grad_(True)
         adapter.requires_grad_(True)
-        codebook.requires_grad_(True)
 
         opt = torch.optim.AdamW([
             {"params": decoder.parameters(), "lr": args.lr_decoder},
             {"params": adapter.parameters(), "lr": args.lr_adapter},
-            {"params": [codebook], "lr": args.lr_codebook},
         ], weight_decay=args.weight_decay)
 
         def lr_lambda(step):
@@ -313,7 +317,9 @@ def main():
                                  max(1, args.steps // 2), args.steps]))
         log(f"vq train start steps={args.steps} milestones={milestones} "
             f"N_train={len(train_items)} N_val={len(val_items)} K={codebook.shape[0]} "
-            f"set_steps={args.vq_set_steps} p0={args.vq_p0_prob} p1={args.vq_p1_prob}")
+            f"set_steps={args.vq_set_steps} p0={args.vq_p0_prob} p1={args.vq_p1_prob} "
+            f"ema_decay={args.ema_decay} dead_window={args.dead_window_steps} "
+            f"commit_w={args.vq_commit_weight}")
 
         def save_vq_ckpt(path, step):
             torch.save(dict(
@@ -342,9 +348,41 @@ def main():
             it = random.choice(train_items)
             enc = it["enc_tokens"].to(args.device, dtype=torch.float32)
             x_tok = adapter(enc)  # [N,256,1024]
+            # VQ assignment + EMA codebook update + dead-code revival (no grad)
             with torch.no_grad():
-                idx = vq_assign_indices(x_tok, codebook)
-            q = codebook[idx]  # [N,256,1024], grad -> codebook
+                x_det = x_tok.detach()
+                idx = vq_assign_indices(x_det, codebook)
+                k_size = codebook.shape[0]
+                flat_idx = idx.reshape(-1)
+                xf = x_det.reshape(-1, x_det.shape[-1])
+                counts = torch.bincount(flat_idx, minlength=k_size).float()
+                used = (counts > 0).nonzero(as_tuple=False).reshape(-1)
+                if used.numel() > 0:
+                    sums = torch.zeros_like(codebook.data)
+                    sums.index_add_(0, flat_idx, xf)
+                    means = sums[used] / counts[used].unsqueeze(1)
+                    codebook.data[used] = (
+                        args.ema_decay * codebook.data[used]
+                        + (1.0 - args.ema_decay) * means)
+                    ema_last_used[used] = step
+                revived = 0
+                if (args.dead_revive_interval > 0 and
+                        step % args.dead_revive_interval == 0):
+                    dead = (step - ema_last_used) >= args.dead_window_steps
+                    n_dead = int(dead.sum().item())
+                    if n_dead > 0:
+                        ridx = torch.randint(0, xf.shape[0], (n_dead,),
+                                             device=xf.device)
+                        codebook.data[dead] = xf[ridx].clone()
+                        ema_last_used[dead] = step
+                        revived = n_dead
+                        total_revived += n_dead
+                q = codebook[idx]
+                # per-step utilization stats
+                c_nz = counts[counts > 0]
+                probs = c_nz / c_nz.sum().clamp_min(1.0)
+                active = int(c_nz.numel())
+                ppl = float(torch.exp(-(probs * probs.log()).sum()).item())
             # straight-through for adapter path; decoder forward sees q exactly
             q_st = x_tok + (q - x_tok).detach()
             codebook_loss = ((q - x_tok.detach()) ** 2).mean()
@@ -377,8 +415,7 @@ def main():
             finally:
                 handle.remove()
             rec_loss = opt_loss(metric, it["target"], pred, args.loss)
-            loss = rec_loss + args.vq_codebook_weight * codebook_loss + \
-                args.vq_commit_weight * commit_loss
+            loss = rec_loss + args.vq_commit_weight * commit_loss
             opt.zero_grad(set_to_none=True)
             loss.backward()
 
@@ -391,9 +428,8 @@ def main():
 
             gn_d = _gn(decoder.parameters())
             gn_a = _gn(adapter.parameters())
-            gn_c = _gn([codebook])
             torch.nn.utils.clip_grad_norm_(
-                list(decoder.parameters()) + list(adapter.parameters()) + [codebook], 1.0)
+                list(decoder.parameters()) + list(adapter.parameters()), 1.0)
             opt.step()
             sched.step()
             lv = float(loss.detach().item())
@@ -403,20 +439,23 @@ def main():
                 mem = torch.cuda.max_memory_allocated(args.device) / 1e9
                 log(f"vq step {step}/{args.steps} loss={lv:.4f} "
                     f"avg{min(args.log_every, step)}={recent:.4f} "
-                    f"rec={float(rec_loss.detach()):.4f} cb={float(codebook_loss.detach()):.4f} "
+                    f"rec={float(rec_loss.detach()):.4f} mse={float(codebook_loss.detach()):.4f} "
                     f"cm={float(commit_loss.detach()):.4f} tok_rel={tok_mse/tok_var:.4f} "
+                    f"act={active}/{codebook.shape[0]} ppl={ppl:.0f} rev={revived} "
                     f"set={t_set}/{args.vq_set_steps} frac={k_rep/n_slots:.3f} "
                     f"lr_d={opt.param_groups[0]['lr']:.2e} "
-                    f"gd={gn_d:.2f} ga={gn_a:.3f} gc={gn_c:.2f} mem={mem:.2f}G "
+                    f"gd={gn_d:.2f} ga={gn_a:.3f} mem={mem:.2f}G "
                     f"elapsed={time.time()-t0:.1f}s")
                 rec.add(probe="vq_train_step", step=step, loss=lv, loss_avg=recent,
                         rec_loss=float(rec_loss.detach()),
-                        codebook_loss=float(codebook_loss.detach()),
+                        codebook_mse=float(codebook_loss.detach()),
                         commit_loss=float(commit_loss.detach()),
-                        tok_rel=tok_mse / tok_var, set_step=int(t_set),
-                        replaced_frac=k_rep / n_slots,
+                        tok_rel=tok_mse / tok_var,
+                        active_codes=active, perplexity=ppl, revived=revived,
+                        total_revived=total_revived,
+                        set_step=int(t_set), replaced_frac=k_rep / n_slots,
                         lr_decoder=opt.param_groups[0]["lr"],
-                        grad_decoder=gn_d, grad_adapter=gn_a, grad_codebook=gn_c,
+                        grad_decoder=gn_d, grad_adapter=gn_a,
                         mem_gb=mem, elapsed_s=time.time() - t0)
             if step in milestones:
                 ckpt_path = out_root / "ar" / f"vq_{args.tag}_step{step}.pt"
