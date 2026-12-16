@@ -20,10 +20,11 @@ cd "$REPO"
   --train_extra_parts /gdata1/zhaojy/datasets/progvc720/part_0005 \
   --train_clips "${ARQ_TRAIN_CLIPS:-2048}" --val_clips "${ARQ_VAL_CLIPS:-64}" \
   --steps "${ARQ_STEPS:-20000}" --warmup_steps "${ARQ_WARMUP:-200}" \
+  --vq_dim "${ARQ_VQ_DIM:-256}" \
   --lr_decoder "${ARQ_LR_DECODER:-1e-5}" \
   --lr_adapter "${ARQ_LR_ADAPTER:-5e-5}" \
+  --lr_proj "${ARQ_LR_PROJ:-2e-4}" \
   --codebook_size "${ARQ_CODEBOOK_SIZE:-4096}" \
-  --build_init_codebook 1 --codebook_prefix vqinit_k \
   --codebook_train_items "${ARQ_CB_TRAIN_ITEMS:-1024}" \
   --codebook_max_tokens "${ARQ_CB_MAX_TOKENS:-262144}" \
   --codebook_kmeans_iters "${ARQ_CB_ITERS:-25}" \
@@ -45,7 +46,7 @@ if [ "$RC1" -ne 0 ]; then
 fi
 
 VQ_CKPT="$OUT/ar/vq_${VQ_TAG}_step${ARQ_STEPS:-20000}.pt"
-VQ_CODEBOOK="$OUT/ar/codebook_vq_k${ARQ_CODEBOOK_SIZE:-4096}_${VQ_TAG}.pt"
+VQ_CODEBOOK="$OUT/ar/codebook_vq_k${ARQ_CODEBOOK_SIZE:-4096}_d${ARQ_VQ_DIM:-256}_${VQ_TAG}.pt"
 if [ ! -f "$VQ_CKPT" ] || [ ! -f "$VQ_CODEBOOK" ]; then
   echo "[ar_driver] missing vq outputs: $VQ_CKPT / $VQ_CODEBOOK" | tee -a "$DRIVER"
   exit 2

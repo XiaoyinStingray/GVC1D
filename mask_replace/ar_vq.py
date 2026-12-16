@@ -42,7 +42,7 @@ from mask_replace.finetune_big import (
     MaskAdapter, collect_files, build_items_from_files, cast_item_for_decoder,
 )
 from mask_replace.ar_model import (
-    load_codebook, quantize_tokens, entropy_from_logits, bits_from_logits,
+    load_codebook, quantize_tokens, fit_kmeans,
 )
 from mask_replace.ar_train import build_adapter_codebooks
 
@@ -84,8 +84,8 @@ def sample_progressive_mask(args, n_slots, step):
     return sel.unsqueeze(0), t, k
 
 
-def eval_vq(args, model, metric, decoder, adapter, codebook, val_items, rec,
-            probe_name, p_values, max_items=64):
+def eval_vq(args, model, metric, decoder, adapter, proj_enc, proj_dec, codebook,
+            val_items, rec, probe_name, p_values, max_items=64):
     if not val_items:
         return []
     device = args.device
@@ -100,11 +100,15 @@ def eval_vq(args, model, metric, decoder, adapter, codebook, val_items, rec,
             item_dec = cast_item_for_decoder(item, dec_dtype, device)
             enc = item["enc_tokens"].to(device=device, dtype=torch.float32)
             x_tok = adapter(enc)  # [N,256,1024]
-            labels = quantize_tokens(x_tok, codebook)  # [N,256]
-            q = codebook.to(device=device, dtype=torch.float32)[labels]
+            z_tok = proj_enc(x_tok)  # [N,256,d]
+            labels = quantize_tokens(z_tok, codebook)  # [N,256]
+            q = proj_dec(codebook.to(device=device, dtype=torch.float32)[labels])
             tok_mse = float(((x_tok - q) ** 2).mean().item())
             xt_flat = x_tok.reshape(-1, x_tok.shape[-1])
             tok_var = float(xt_flat.var(dim=0).mean().item()) + 1e-12
+            z_flat = z_tok.reshape(-1, z_tok.shape[-1])
+            z_mse = float(((z_tok - codebook[labels]) ** 2).mean().item())
+            z_var = float(z_flat.var(dim=0).mean().item()) + 1e-12
             repl = (q + pos.unsqueeze(0)).to(dtype=dec_dtype)
             base = item.get("baseline_metrics", None)
             for pval in p_values:
@@ -126,7 +130,8 @@ def eval_vq(args, model, metric, decoder, adapter, codebook, val_items, rec,
                 row = dict(probe=probe_name, variant="quantized", item=i, p=float(pval),
                            lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
                            msssim=m["msssim"], tok_mse=tok_mse,
-                           tok_rel=tok_mse / tok_var)
+                           tok_rel=tok_mse / tok_var,
+                           z_mse=z_mse, z_rel=z_mse / z_var)
                 if base is not None:
                     row.update(lpips_before=base["lpips"], dists_before=base["dists"],
                                psnr_before=base["psnr"], msssim_before=base["msssim"])
@@ -142,7 +147,8 @@ def eval_vq(args, model, metric, decoder, adapter, codebook, val_items, rec,
             m = compute_metrics(metric, item["target"], pred)
             row = dict(probe=probe_name, variant="continuous_p1", item=i, p=1.0,
                        lpips=m["lpips"], dists=m["dists"], psnr=m["psnr"],
-                       msssim=m["msssim"], tok_mse=0.0, tok_rel=0.0)
+                       msssim=m["msssim"], tok_mse=0.0, tok_rel=0.0,
+                       z_mse=0.0, z_rel=0.0)
             if base is not None:
                 row.update(lpips_before=base["lpips"], dists_before=base["dists"],
                            psnr_before=base["psnr"], msssim_before=base["msssim"])
@@ -155,7 +161,9 @@ def eval_vq(args, model, metric, decoder, adapter, codebook, val_items, rec,
             if sub:
                 log(f"{probe_name} {variant} p={pval:.4f} n={len(sub)} "
                     f"lpips={np.mean([r['lpips'] for r in sub]):.5f} "
-                    f"dists={np.mean([r['dists'] for r in sub]):.5f}")
+                    f"dists={np.mean([r['dists'] for r in sub]):.5f} "
+                    f"tok_rel={np.mean([r.get('tok_rel', 0) for r in sub]):.4f} "
+                    f"z_rel={np.mean([r.get('z_rel', 0) for r in sub]):.4f}")
     return rows
 
 
@@ -170,9 +178,37 @@ def aggregate_vq_rows(rows):
                         dists=float(np.mean([r["dists"] for r in sub])),
                         psnr=float(np.mean([r["psnr"] for r in sub])),
                         msssim=float(np.mean([r["msssim"] for r in sub])),
-                        tok_mse=float(np.mean([r["tok_mse"] for r in sub])),
-                        tok_rel=float(np.mean([r["tok_rel"] for r in sub]))))
+                        tok_mse=float(np.mean([r.get("tok_mse", 0) for r in sub])),
+                        tok_rel=float(np.mean([r.get("tok_rel", 0) for r in sub])),
+                        z_mse=float(np.mean([r.get("z_mse", 0) for r in sub])),
+                        z_rel=float(np.mean([r.get("z_rel", 0) for r in sub]))))
     return out
+
+
+def sample_adapter_tokens(args, train_items, adapter, device):
+    rng = random.Random(args.seed)
+    n_pick = min(len(train_items), args.codebook_train_items)
+    sampled = rng.sample(train_items, n_pick)
+    chunks = []
+    t0 = time.time()
+    with torch.no_grad():
+        for s in range(0, len(sampled), 64):
+            batch = sampled[s:s + 64]
+            enc = torch.cat([it["enc_tokens"].to(device=device, dtype=torch.float32)
+                             for it in batch], dim=0)
+            toks = adapter(enc)  # [B,256,1024]
+            chunks.append(toks.reshape(-1, toks.shape[-1]).to(
+                dtype=torch.float16, device="cpu"))
+            if s == 0 or (s // 64 + 1) % 8 == 0:
+                log(f"low-dim target extract: {min(s+64, len(sampled))}/{len(sampled)} "
+                    f"elapsed={time.time()-t0:.1f}s")
+    X_cpu = torch.cat(chunks, dim=0)
+    del chunks
+    g = torch.Generator(device="cpu").manual_seed(args.seed)
+    if X_cpu.shape[0] > args.codebook_max_tokens:
+        sel = torch.randperm(X_cpu.shape[0], generator=g)[:args.codebook_max_tokens]
+        X_cpu = X_cpu[sel]
+    return X_cpu.float().to(device)
 
 
 def main():
@@ -201,8 +237,10 @@ def main():
     p.add_argument("--train_qps", nargs="+", type=int, default=[0, 2, 4, 7])
     p.add_argument("--steps", type=int, default=20000)
     p.add_argument("--warmup_steps", type=int, default=200)
+    p.add_argument("--vq_dim", type=int, default=256)
     p.add_argument("--lr_decoder", type=float, default=1e-5)
     p.add_argument("--lr_adapter", type=float, default=5e-5)
+    p.add_argument("--lr_proj", type=float, default=2e-4)
     p.add_argument("--weight_decay", type=float, default=1e-4)
     p.add_argument("--vq_codebook_weight", type=float, default=0.0)
     p.add_argument("--vq_commit_weight", type=float, default=0.25)
@@ -278,20 +316,42 @@ def main():
         old_flash = ga_module._HAS_FLASH_ATTN
         ga_module._HAS_FLASH_ATTN = False
 
-        # codebook initialization
-        if args.init_codebook and Path(args.init_codebook).exists():
-            codebook_init, cb_meta = load_codebook(args.init_codebook, args.device)
-            log(f"loaded init codebook {args.init_codebook} K={codebook_init.shape[0]}")
+        # Low-dim VQ bottleneck init: PCA projection 1024->d + k-means codebook in d
+        width = decoder.width
+        vq_dim = min(int(args.vq_dim), width)
+        X = sample_adapter_tokens(args, train_items, adapter, args.device)
+        mu = X.mean(dim=0, keepdim=True)
+        Xc = X - mu
+        if vq_dim < width:
+            cov = (Xc.T @ Xc) / float(X.shape[0])
+            evals, evecs = torch.linalg.eigh(cov)
+            order = torch.argsort(evals, descending=True)
+            evals = evals[order]
+            V = evecs[:, order[:vq_dim]].contiguous()  # [width, d]
+            explained = float(evals[:vq_dim].sum().item() /
+                              evals.clamp_min(0).sum().item())
         else:
-            if args.build_init_codebook:
-                built = build_adapter_codebooks(
-                    args, train_items, adapter, [args.codebook_size],
-                    out_root / "ar", args.device)
-                cb_path, cb_meta = built[int(args.codebook_size)]
-                codebook_init, _ = load_codebook(str(cb_path), args.device)
-                log(f"built k-means init codebook {cb_path} K={codebook_init.shape[0]}")
-            else:
-                raise FileNotFoundError("no init codebook; pass --init_codebook or --build_init_codebook 1")
+            V = torch.eye(width, device=args.device, dtype=torch.float32)
+            explained = 1.0
+        enc_w = V.T.contiguous()  # [d, width]
+        enc_b = -(V.T @ mu.squeeze(0))
+        dec_w = V.contiguous()  # [width, d]
+        dec_b = mu.squeeze(0).clone()
+        proj_enc = nn.Linear(width, vq_dim, bias=True).to(args.device).float()
+        proj_dec = nn.Linear(vq_dim, width, bias=True).to(args.device).float()
+        with torch.no_grad():
+            proj_enc.weight.copy_(enc_w)
+            proj_enc.bias.copy_(enc_b)
+            proj_dec.weight.copy_(dec_w)
+            proj_dec.bias.copy_(dec_b)
+            Z = proj_enc(X)
+            codebook_init, cb_meta = fit_kmeans(
+                Z, k=args.codebook_size, iters=args.codebook_kmeans_iters,
+                seed=args.seed, device=args.device, log_fn=log)
+        log(f"low-dim VQ bottleneck: width={width} -> d={vq_dim}, PCA explained={explained:.4f}, "
+            f"codebook K={codebook_init.shape[0]} recon_rel={cb_meta['recon_rel']:.4f}")
+        del X, Xc, Z
+        torch.cuda.empty_cache()
         codebook = nn.Parameter(
             codebook_init.to(args.device).float().clone(), requires_grad=False)
         ema_last_used = torch.zeros(codebook.shape[0], dtype=torch.long,
@@ -304,6 +364,8 @@ def main():
         opt = torch.optim.AdamW([
             {"params": decoder.parameters(), "lr": args.lr_decoder},
             {"params": adapter.parameters(), "lr": args.lr_adapter},
+            {"params": proj_enc.parameters(), "lr": args.lr_proj},
+            {"params": proj_dec.parameters(), "lr": args.lr_proj},
         ], weight_decay=args.weight_decay)
 
         def lr_lambda(step):
@@ -316,27 +378,45 @@ def main():
         milestones = sorted(set([max(1, args.steps // 4),
                                  max(1, args.steps // 2), args.steps]))
         log(f"vq train start steps={args.steps} milestones={milestones} "
-            f"N_train={len(train_items)} N_val={len(val_items)} K={codebook.shape[0]} "
+            f"N_train={len(train_items)} N_val={len(val_items)} K={codebook.shape[0]} d={vq_dim} "
             f"set_steps={args.vq_set_steps} p0={args.vq_p0_prob} p1={args.vq_p1_prob} "
             f"ema_decay={args.ema_decay} dead_window={args.dead_window_steps} "
             f"commit_w={args.vq_commit_weight}")
+
+        def proj_meta():
+            return dict(
+                type="linear", in_dim=int(width), vq_dim=int(vq_dim),
+                enc_weight=proj_enc.weight.detach().cpu().float(),
+                enc_bias=proj_enc.bias.detach().cpu().float(),
+                dec_weight=proj_dec.weight.detach().cpu().float(),
+                dec_bias=proj_dec.bias.detach().cpu().float(),
+            )
 
         def save_vq_ckpt(path, step):
             torch.save(dict(
                 step=step,
                 decoder_state_dict={k: v.detach().cpu() for k, v in decoder.state_dict().items()},
                 adapter_state_dict={k: v.detach().cpu() for k, v in adapter.state_dict().items()},
+                proj_enc_state_dict={k: v.detach().cpu() for k, v in proj_enc.state_dict().items()},
+                proj_dec_state_dict={k: v.detach().cpu() for k, v in proj_dec.state_dict().items()},
                 codebook_centroids=codebook.detach().cpu().float(),
                 args=vars(args),
             ), path)
 
         def save_codebook_file(path, meta_extra=None):
-            meta = dict(k=int(codebook.shape[0]), dim=int(codebook.shape[1]),
-                        target="adapter_enc_learned", vq_tag=args.tag,
+            with torch.no_grad():
+                proj_centroids = proj_dec(codebook).detach().cpu().float()  # [K,1024]
+            meta = dict(k=int(codebook.shape[0]), vq_dim=int(vq_dim), dim=int(width),
+                        target="adapter_proj_enc_learned", vq_tag=args.tag,
                         init_ckpt=args.init_ckpt)
             if meta_extra:
                 meta.update(meta_extra)
-            torch.save(dict(centroids=codebook.detach().cpu().float(), meta=meta), path)
+            torch.save(dict(
+                centroids=proj_centroids,
+                raw_centroids=codebook.detach().cpu().float(),
+                projection=proj_meta(),
+                meta=meta,
+            ), path)
             with open(path.with_suffix(".meta.json"), "w", encoding="utf-8") as f:
                 json.dump(meta, f, indent=2, ensure_ascii=False, default=str)
 
@@ -348,13 +428,14 @@ def main():
             it = random.choice(train_items)
             enc = it["enc_tokens"].to(args.device, dtype=torch.float32)
             x_tok = adapter(enc)  # [N,256,1024]
-            # VQ assignment + EMA codebook update + dead-code revival (no grad)
+            z_e = proj_enc(x_tok)  # [N,256,d], grad -> adapter + P
+            # VQ assignment + EMA codebook update + dead-code revival (no grad, in d-space)
             with torch.no_grad():
-                x_det = x_tok.detach()
-                idx = vq_assign_indices(x_det, codebook)
+                z_det = z_e.detach()
+                idx = vq_assign_indices(z_det, codebook)
                 k_size = codebook.shape[0]
                 flat_idx = idx.reshape(-1)
-                xf = x_det.reshape(-1, x_det.shape[-1])
+                xf = z_det.reshape(-1, z_det.shape[-1])
                 counts = torch.bincount(flat_idx, minlength=k_size).float()
                 used = (counts > 0).nonzero(as_tuple=False).reshape(-1)
                 if used.numel() > 0:
@@ -377,24 +458,27 @@ def main():
                         ema_last_used[dead] = step
                         revived = n_dead
                         total_revived += n_dead
-                q = codebook[idx]
+                q_z = codebook[idx]
                 # per-step utilization stats
                 c_nz = counts[counts > 0]
                 probs = c_nz / c_nz.sum().clamp_min(1.0)
                 active = int(c_nz.numel())
                 ppl = float(torch.exp(-(probs * probs.log()).sum()).item())
-            # straight-through for adapter path; decoder forward sees q exactly
-            q_st = x_tok + (q - x_tok).detach()
-            codebook_loss = ((q - x_tok.detach()) ** 2).mean()
-            commit_loss = ((x_tok - q.detach()) ** 2).mean()
-            tok_mse = float(((x_tok.detach() - q.detach()) ** 2).mean().item())
+            # straight-through in low-d VQ space; decoder sees Q(q_z) exactly
+            q_z_st = z_e + (q_z - z_e).detach()
+            q_dec = proj_dec(q_z_st)  # [N,256,1024]
+            codebook_loss = ((q_z - z_e.detach()) ** 2).mean()
+            commit_loss = ((z_e - q_z.detach()) ** 2).mean()
+            tok_mse = float(((x_tok.detach() - q_dec.detach()) ** 2).mean().item())
             xt_flat = x_tok.detach().reshape(-1, x_tok.shape[-1])
             tok_var = float(xt_flat.var(dim=0).mean().item()) + 1e-12
+            zt_flat = z_e.detach().reshape(-1, z_e.shape[-1])
+            z_var = float(zt_flat.var(dim=0).mean().item()) + 1e-12
 
             sel_cpu, t_set, k_rep = sample_progressive_mask(args, n_slots, step)
             sel = sel_cpu.to(args.device).unsqueeze(-1)
             pos_live = decoder.positional_embedding[1:1 + n_slots]
-            repl = (q_st + pos_live.unsqueeze(0)).to(dtype=torch.float32)
+            repl = (q_dec + pos_live.unsqueeze(0)).to(dtype=torch.float32)
 
             z = it["z"].to(args.device).float()
             cond = {k: (v.to(args.device).float() if torch.is_tensor(v) else v)
@@ -428,8 +512,10 @@ def main():
 
             gn_d = _gn(decoder.parameters())
             gn_a = _gn(adapter.parameters())
+            gn_p = _gn(list(proj_enc.parameters()) + list(proj_dec.parameters()))
             torch.nn.utils.clip_grad_norm_(
-                list(decoder.parameters()) + list(adapter.parameters()), 1.0)
+                list(decoder.parameters()) + list(adapter.parameters()) +
+                list(proj_enc.parameters()) + list(proj_dec.parameters()), 1.0)
             opt.step()
             sched.step()
             lv = float(loss.detach().item())
@@ -441,36 +527,40 @@ def main():
                     f"avg{min(args.log_every, step)}={recent:.4f} "
                     f"rec={float(rec_loss.detach()):.4f} mse={float(codebook_loss.detach()):.4f} "
                     f"cm={float(commit_loss.detach()):.4f} tok_rel={tok_mse/tok_var:.4f} "
+                    f"z_rel={float(codebook_loss.detach())/z_var:.4f} "
                     f"act={active}/{codebook.shape[0]} ppl={ppl:.0f} rev={revived} "
                     f"set={t_set}/{args.vq_set_steps} frac={k_rep/n_slots:.3f} "
                     f"lr_d={opt.param_groups[0]['lr']:.2e} "
-                    f"gd={gn_d:.2f} ga={gn_a:.3f} mem={mem:.2f}G "
+                    f"gd={gn_d:.2f} ga={gn_a:.3f} gp={gn_p:.2f} mem={mem:.2f}G "
                     f"elapsed={time.time()-t0:.1f}s")
                 rec.add(probe="vq_train_step", step=step, loss=lv, loss_avg=recent,
                         rec_loss=float(rec_loss.detach()),
                         codebook_mse=float(codebook_loss.detach()),
                         commit_loss=float(commit_loss.detach()),
                         tok_rel=tok_mse / tok_var,
+                        z_rel=float(codebook_loss.detach()) / z_var,
                         active_codes=active, perplexity=ppl, revived=revived,
                         total_revived=total_revived,
                         set_step=int(t_set), replaced_frac=k_rep / n_slots,
                         lr_decoder=opt.param_groups[0]["lr"],
-                        grad_decoder=gn_d, grad_adapter=gn_a,
+                        grad_decoder=gn_d, grad_adapter=gn_a, grad_proj=gn_p,
                         mem_gb=mem, elapsed_s=time.time() - t0)
             if step in milestones:
                 ckpt_path = out_root / "ar" / f"vq_{args.tag}_step{step}.pt"
                 save_vq_ckpt(ckpt_path, step)
-                save_codebook_file(out_root / "ar" / f"codebook_vq_k{codebook.shape[0]}_{args.tag}.pt")
+                save_codebook_file(
+                    out_root / "ar" /
+                    f"codebook_vq_k{codebook.shape[0]}_d{vq_dim}_{args.tag}.pt")
                 log(f"vq milestone ckpt saved {ckpt_path}")
                 rec.add(probe="milestone_ckpt", step=step, path=str(ckpt_path))
                 if args.eval_at_milestones and val_items:
-                    rows = eval_vq(args, model, metric, decoder, adapter, codebook,
+                    rows = eval_vq(args, model, metric, decoder, adapter,
+                                   proj_enc, proj_dec, codebook,
                                    val_items, rec, f"vq_val_step{step}",
                                    args.eval_p, max_items=args.val_eval_items)
                     all_eval_rows.extend(rows)
                     decoder.train()
                     adapter.train()
-                    codebook.requires_grad_(True)
 
         sp = out_root / "results" / f"ar_vq_{args.tag}.summary.json"
         with open(sp, "w", encoding="utf-8") as f:

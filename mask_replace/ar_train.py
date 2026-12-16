@@ -44,13 +44,14 @@ from mask_replace.finetune_big import (
     cast_item_for_decoder, MaskAdapter,
 )
 from mask_replace.ar_model import (
-    load_codebook, quantize_tokens, fit_kmeans, entropy_from_logits,
-    bits_from_logits, CodebookSetPredictor, build_predictor_inputs,
-    rollout_set_by_set, _select_topk_per_row,
+    load_codebook, quantize_tokens, quantize_with_codebook, fit_kmeans,
+    entropy_from_logits, bits_from_logits, CodebookSetPredictor,
+    build_predictor_inputs, rollout_set_by_set, _select_topk_per_row,
 )
 
 
-def attach_ar_labels(items, model, codebook, device, role, adapter=None, batch_size=16):
+def attach_ar_labels(items, model, codebook, device, role, adapter=None, batch_size=16,
+                     cb_meta=None):
     """Attach codebook labels for each item.
 
     If adapter is given (default in new pipeline): target image tokens are
@@ -66,7 +67,7 @@ def attach_ar_labels(items, model, codebook, device, role, adapter=None, batch_s
             encs = [it["enc_tokens"].to(device=device, dtype=torch.float32) for it in batch]
             with torch.no_grad():
                 toks = adapter(torch.cat(encs, dim=0))
-                labels = quantize_tokens(toks, codebook)
+                labels = quantize_with_codebook(toks, codebook, cb_meta)
             off = 0
             for it, enc in zip(batch, encs):
                 n = enc.shape[0]
@@ -385,12 +386,13 @@ def eval_stage0(args, model, metric, decoder, codebooks, adapter, val_items,
                            psnr_before=base["psnr"], msssim_before=base["msssim"])
             rec.add(**row)
             rows.append(row)
-        for cb_name, cb, cb_meta in codebooks:
+        for cb_name, cb, cb_meta_i in codebooks:
             # labels per item
             labels_list = []
             for i in range(len(items)):
                 raw = raw_tokens[i].to(device=device, dtype=torch.float32)
-                labels_list.append(quantize_tokens(raw, cb).to(dtype=torch.long))
+                labels_list.append(
+                    quantize_with_codebook(raw, cb, cb_meta_i).to(dtype=torch.long))
             for i, item in enumerate(items):
                 item_dec = cast_item_for_decoder(item, dec_dtype, device)
                 labels = labels_list[i]
@@ -732,9 +734,9 @@ def main():
         log(f"using codebook: {args.codebook} K={codebook.shape[0]} dim={codebook.shape[1]}")
 
         attach_ar_labels(train_items, model, codebook, args.device, "train",
-                         adapter=adapter)
+                         adapter=adapter, cb_meta=cb_meta)
         attach_ar_labels(val_items, model, codebook, args.device, "val",
-                         adapter=adapter)
+                         adapter=adapter, cb_meta=cb_meta)
 
         predictor = CodebookSetPredictor(
             width=decoder.width, n_slots=decoder.grid_size ** 2,

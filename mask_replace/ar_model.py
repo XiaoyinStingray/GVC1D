@@ -18,6 +18,35 @@ def load_codebook(path, device="cpu"):
     return centroids.float().to(device), meta
 
 
+def quantize_with_codebook(tokens, codebook, cb_meta=None, chunk=4096):
+    """Quantize decoder-side continuous tokens to codebook indices.
+
+    Supports both direct 1024-d codebook and low-dim VQ bottleneck codebook
+    (cb_meta contains raw_centroids [K,d] and projection dict with enc/dec weights).
+    """
+    if cb_meta and "projection" in cb_meta and "raw_centroids" in cb_meta:
+        proj = cb_meta["projection"]
+        dev = tokens.device
+        enc_w = proj["enc_weight"].to(device=dev, dtype=torch.float32)
+        enc_b = proj["enc_bias"].to(device=dev, dtype=torch.float32)
+        raw = cb_meta["raw_centroids"].to(device=dev, dtype=torch.float32)
+        with torch.no_grad():
+            z = torch.nn.functional.linear(tokens.float(), enc_w, enc_b)
+            return quantize_tokens(z, raw, chunk=chunk)
+    return quantize_tokens(tokens, codebook, chunk=chunk)
+
+
+def project_codebook_entries(codebook, cb_meta=None):
+    """Return decoder-width [K,1024] entries (Q(E) for low-dim bottleneck)."""
+    if cb_meta and "projection" in cb_meta and "raw_centroids" in cb_meta:
+        proj = cb_meta["projection"]
+        raw = cb_meta["raw_centroids"].to(dtype=torch.float32)
+        q = torch.nn.functional.linear(
+            raw, proj["dec_weight"].float(), proj["dec_bias"].float())
+        return q
+    return codebook
+
+
 def quantize_tokens(tokens, codebook, chunk=4096):
     """Nearest Euclidean codebook index for tokens [..., D] -> labels [...]."""
     d = tokens.shape[-1]
