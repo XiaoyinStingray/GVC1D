@@ -238,8 +238,13 @@ def main():
         ga_module._HAS_FLASH_ATTN = False
 
         deltas = [float(v) for v in args.deltas.split(",")]
-        # empirical bits map on val items (or train subset if no val)
-        bit_items = val_items[:min(64, len(val_items))] if val_items else train_items[:64]
+        # empirical marginal bits estimated on train sample (no val leakage)
+        if train_items:
+            g_bit = torch.Generator(device="cpu").manual_seed(args.seed + 2026)
+            idxs = torch.randperm(len(train_items), generator=g_bit)[:min(64, len(train_items))].tolist()
+            bit_items = [train_items[i] for i in idxs]
+        else:
+            bit_items = val_items[:64]
         bits_map = {}
         with torch.no_grad():
             xs_b = [adapter(it["enc_tokens"].to(args.device, dtype=torch.float32)).float()
