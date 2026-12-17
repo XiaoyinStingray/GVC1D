@@ -96,8 +96,8 @@ class ScalarSetPredictor(nn.Module):
 
     def q_to_bins(self, q):
         idx = q.long() - self.lo.view(1, 1, -1)
-        maxb = self.nbins.view(1, 1, -1) - 1
-        return idx.clamp(0, maxb)
+        maxb = (self.nbins.view(1, 1, -1) - 1).expand_as(idx)
+        return torch.minimum(idx.clamp_min(0), maxb)
 
     def forward(self, latent, cond_x, q_labels, revealed_mask):
         device = latent.device
