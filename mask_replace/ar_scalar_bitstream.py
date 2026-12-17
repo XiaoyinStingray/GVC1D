@@ -253,7 +253,7 @@ def main():
         trels = []
         with torch.no_grad():
             for x, q in zip(xs, q_items):
-                xr = ((q.to(args.device).float() * delta) @ Vd.T) + mu
+                xr = (((q.to(args.device).float() * delta) * st) @ Vd.T) + mu
                 recs.append(xr)
                 trels.append(float(((x - xr) ** 2).mean().item() /
                                    (x.reshape(-1, x.shape[-1]).var(dim=0).mean().item() + 1e-12)))
