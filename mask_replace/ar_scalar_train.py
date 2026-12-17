@@ -71,6 +71,7 @@ class ScalarSetPredictor(nn.Module):
         self.register_buffer("lo", torch.zeros(vq_dim, dtype=torch.long))
         self.register_buffer("nbins", torch.ones(vq_dim, dtype=torch.long))
         self.register_buffer("valid_mask", torch.ones(vq_dim, max_bins, dtype=torch.bool))
+        self.use_checkpoint = False
 
     def init_from_decoder(self, slot_pos, mask_token, mu, Vd, st, delta, lo, hi):
         with torch.no_grad():
@@ -104,9 +105,13 @@ class ScalarSetPredictor(nn.Module):
         dtype = latent.dtype
         q = q_labels.to(device=device, dtype=torch.float32)
         xq = self.reconstruct(q).to(dtype=dtype)
+        return self.forward_with_slots(latent, cond_x, xq, revealed_mask)
+
+    def forward_with_slots(self, latent, cond_x, slot_x, revealed_mask):
+        dtype = latent.dtype
         pos = self.slot_pos.unsqueeze(0).to(dtype=dtype)
         mask_slot = self.mask_token.view(1, 1, -1).to(dtype=dtype) + pos
-        rev_slot = xq + pos
+        rev_slot = slot_x.to(dtype=dtype) + pos
         slots = torch.where(revealed_mask.unsqueeze(-1), rev_slot, mask_slot)
         te = self.type_emb.to(dtype=dtype)
         qseq = torch.cat([
@@ -114,12 +119,24 @@ class ScalarSetPredictor(nn.Module):
             cond_x + te[1].view(1, 1, -1),
             slots + te[2].view(1, 1, -1),
         ], dim=1)
+        use_ckpt = bool(getattr(self, "use_checkpoint", False)) and torch.is_grad_enabled()
         for blk in self.self_layers:
-            qseq = blk(qseq)
+            if use_ckpt:
+                from torch.utils.checkpoint import checkpoint as _ckpt
+                qseq = _ckpt(blk, qseq, use_reentrant=False)
+            else:
+                qseq = blk(qseq)
         slot_q = qseq[:, self.n_latent + cond_x.shape[1]:, :]
         logits = self.head(self.ln_out(slot_q))
         B, L, _ = logits.shape
         return logits.view(B, L, self.vq_dim, self.max_bins)
+
+    def q_soft(self, logits):
+        l = self.masked_logits(logits).float()
+        p = F.softmax(l, dim=-1)
+        bins = torch.arange(self.max_bins, device=logits.device, dtype=torch.float32)
+        qvals = self.lo.view(1, 1, -1, 1).float() + bins.view(1, 1, 1, -1)
+        return (p * qvals).sum(dim=-1)
 
     def masked_logits(self, logits):
         vm = self.valid_mask.view(1, 1, self.vq_dim, self.max_bins)
