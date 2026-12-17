@@ -107,7 +107,7 @@ class ScalarSetPredictor(nn.Module):
         xq = self.reconstruct(q).to(dtype=dtype)
         return self.forward_with_slots(latent, cond_x, xq, revealed_mask)
 
-    def forward_with_slots(self, latent, cond_x, slot_x, revealed_mask):
+    def forward_with_slots(self, latent, cond_x, slot_x, revealed_mask, return_hidden=False):
         dtype = latent.dtype
         pos = self.slot_pos.unsqueeze(0).to(dtype=dtype)
         mask_slot = self.mask_token.view(1, 1, -1).to(dtype=dtype) + pos
@@ -129,7 +129,10 @@ class ScalarSetPredictor(nn.Module):
         slot_q = qseq[:, self.n_latent + cond_x.shape[1]:, :]
         logits = self.head(self.ln_out(slot_q))
         B, L, _ = logits.shape
-        return logits.view(B, L, self.vq_dim, self.max_bins)
+        logits = logits.view(B, L, self.vq_dim, self.max_bins)
+        if return_hidden:
+            return logits, slot_q
+        return logits
 
     def q_soft(self, logits):
         l = self.masked_logits(logits).float()
