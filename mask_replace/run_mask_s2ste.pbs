@@ -1,0 +1,16 @@
+#!/bin/bash
+#PBS -N gvc1d_s2ste
+#PBS -o /gdata1/zhaojy/exp/ProjectGVC1D/mask_replace/logs/${PBS_JOBID}.out
+#PBS -e /gdata1/zhaojy/exp/ProjectGVC1D/mask_replace/logs/${PBS_JOBID}.err
+#PBS -l nodes=1:ppn=8:gpus=1:e
+#PBS -l walltime=24:00:00
+#PBS -r y
+
+cd $PBS_O_WORKDIR
+ulimit -c 0 2>/dev/null || true
+
+startdocker \
+  -P /ghome/zhaojy -D /gdata1/zhaojy/ \
+  -u "--shm-size 32G -e HOME=/gdata1/zhaojy -e USER=zhaojy -e LOGNAME=zhaojy -e TORCH_EXTENSIONS_DIR=/gdata1/zhaojy/.cache/torch_extensions -e MASK_TAG=${PBS_JOBID%%.*}" \
+  -c "/bin/bash /ghome/zhaojy/tasks/ProjectGVC1D/mask_replace/run_s2ste_pbs.sh" \
+  bit:5000/xiongzw_py310_torch26
