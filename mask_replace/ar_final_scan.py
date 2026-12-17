@@ -61,6 +61,20 @@ def quantize_item(adapter, enc_tokens, mu, Vd, st, delta, lo_t, hi_t, device, d)
     return q, xq, n_clip
 
 
+def build_predictor_inputs_dtype(decoder, item, device):
+    dtype = next(decoder.parameters()).dtype
+    z = item["z"].to(device=device, dtype=dtype)
+    n, c, h, w = z.shape
+    x = z.reshape(n, c * h, w).permute(0, 2, 1)
+    latent = decoder.decoder_embed(x)
+    latent = latent + decoder.latent_token_positional_embedding[:w].to(dtype)
+    cond = {}
+    for k, v in item["cond"].items():
+        cond[k] = v.to(device=device, dtype=dtype) if torch.is_tensor(v) else v
+    cond_x = decoder.apply_feature_adaptor(cond, item["fa_idx"], item["stack_shape"])
+    return latent.float(), cond_x.float()
+
+
 def eval_items(args, model, metric, decoder, adapter, predictor, items, mu, Vd, st,
                delta, lo_t, hi_t, d, dataset_name, k_snap, n_steps=8, max_items=0):
     device = args.device
@@ -84,7 +98,7 @@ def eval_items(args, model, metric, decoder, adapter, predictor, items, mu, Vd, 
         n_clip_total += nclip
         B = q_gt.shape[0]
         item_dec = cast_item_for_decoder(item, dec_dtype, device)
-        latent, cond_x = build_predictor_inputs(decoder, item, device)
+        latent, cond_x = build_predictor_inputs_dtype(decoder, item, device)
         baseline_bpp = float(item.get("baseline_bpp", 0.0))
         bm = item.get("baseline_metrics", {}) or {}
         base_row = dict(dataset=dataset_name, item=i, clip=item.get("clip"),
@@ -96,7 +110,8 @@ def eval_items(args, model, metric, decoder, adapter, predictor, items, mu, Vd, 
                         baseline_msssim=float(bm.get("msssim", 0)),
                         n_tiles=int(B))
         # K=0: no replacement (QADA decoder p0)
-        pred, _ = decode_with_mask_transform(model, item_dec, device, None)
+        with torch.no_grad():
+            pred, _ = decode_with_mask_transform(model, item_dec, device, None)
         m = compute_metrics(metric, item["target"], pred)
         rows.append(dict(**base_row, K=0, transmitted_tokens=0, bits_total=0.0,
                          extra_bpp=0.0, total_bpp=baseline_bpp,
@@ -227,6 +242,7 @@ def main():
     p.add_argument("--val_items", type=int, default=256)
     p.add_argument("--max_test_items", type=int, default=0)
     p.add_argument("--reuse_test_cache", type=int, default=1)
+    p.add_argument("--half_decoder_test", type=int, default=1)
     args = p.parse_args()
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     if not torch.cuda.is_available():
@@ -276,6 +292,8 @@ def main():
     decoder.float()
     qck = torch.load(args.qada_ckpt, map_location="cpu")
     decoder.load_state_dict(qck["decoder_state_dict"], strict=True)
+    if args.half_decoder_test and any(ds != "val" for ds in args.datasets):
+        decoder.half()
     ca = qck.get("args", {}) if isinstance(qck.get("args", {}), dict) else {}
     adapter = MaskAdapter(in_dim=768, out_dim=decoder.width,
                           hidden=int(ca.get("adapter_hidden", 2048)),
@@ -285,8 +303,13 @@ def main():
     adapter.eval()
     for q in adapter.parameters(): q.requires_grad_(False)
     old_flash = ga_module._HAS_FLASH_ATTN
-    ga_module._HAS_FLASH_ATTN = False
-    log(f"loaded QADA decoder+adapter from {args.qada_ckpt}")
+    if args.half_decoder_test and any(ds != "val" for ds in args.datasets):
+        ga_module._HAS_FLASH_ATTN = old_flash
+    else:
+        ga_module._HAS_FLASH_ATTN = False
+    log(f"loaded QADA decoder+adapter from {args.qada_ckpt} "
+        f"decoder_dtype={next(decoder.parameters()).dtype} "
+        f"flash={ga_module._HAS_FLASH_ATTN}")
 
     art = torch.load(args.artifact, map_location="cpu", weights_only=False)
     mu = art["mu"].to(args.device).float()
