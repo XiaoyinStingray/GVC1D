@@ -149,7 +149,8 @@ class ControlAdapter(nn.Module):
 
     def forward(self, mask_slots, controls, selected_sets):
         if not selected_sets:
-            return mask_slots
+            zero = sum(p.sum() for p in self.parameters()) * 0.0
+            return mask_slots + zero
         ordered = mask_slots.index_select(1, self.perm.to(mask_slots.device))
         for t in selected_sets:
             t = int(t)
