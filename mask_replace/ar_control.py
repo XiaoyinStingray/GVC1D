@@ -102,8 +102,8 @@ class VectorQuantizer(nn.Module):
         dist = flat.pow(2).sum(1, keepdim=True) + cb.pow(2).sum(1).unsqueeze(0) - 2.0 * flat @ cb.T
         labels = dist.argmin(dim=1)
         q = cb[labels].reshape_as(z_n)
-        commit = F.mse_loss(z_n, q.detach())
-        codebook_loss = F.mse_loss(z_n.detach(), q)
+        commit = (z_n - q.detach()).pow(2).sum(dim=-1).mean()
+        codebook_loss = (z_n.detach() - q).pow(2).sum(dim=-1).mean()
         z_q_st = z_n + (q - z_n).detach()
         return z_q_st, labels.reshape(z.shape[:-1]), commit, codebook_loss, z_n
 
@@ -212,8 +212,8 @@ def main():
     p.add_argument("--heads", type=int, default=8)
     p.add_argument("--mlp_ratio", type=float, default=2.0)
     p.add_argument("--codebook_size", type=int, default=256)
-    p.add_argument("--commit_weight", type=float, default=0.05)
-    p.add_argument("--cb_weight", type=float, default=0.1)
+    p.add_argument("--commit_weight", type=float, default=0.0125)
+    p.add_argument("--cb_weight", type=float, default=0.05)
     p.add_argument("--steps", type=int, default=6000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--lr", type=float, default=2e-4)
