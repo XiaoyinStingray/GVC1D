@@ -118,19 +118,23 @@ class SetUpdateBlock(nn.Module):
     def __init__(self, width=1024, heads=8, mlp_ratio=2.0):
         super().__init__()
         self.c_proj = nn.Linear(width, width)
+        self.skip = nn.Linear(width, width, bias=False)
         self.mlp = nn.Sequential(
             nn.LayerNorm(width),
             nn.Linear(width, int(width * mlp_ratio)),
             nn.GELU(),
             nn.Linear(int(width * mlp_ratio), width),
         )
-        nn.init.normal_(self.mlp[-1].weight, std=0.01)
+        # zero-init last layers: exact no-op at init, but skip gives immediate
+        # non-zero gradient to control/encoder from step 1.
+        nn.init.zeros_(self.skip.weight)
+        nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
 
     def forward(self, q, c):
         # q [B,32,W], c [B,1,W]
         h = q + self.c_proj(c)
-        return q + self.mlp(h)
+        return q + self.skip(c).expand_as(q) + self.mlp(h)
 
 
 class ControlAdapter(nn.Module):
@@ -232,6 +236,8 @@ def main():
     p.add_argument("--cb_weight", type=float, default=0.05)
     p.add_argument("--usage_weight", type=float, default=0.05)
     p.add_argument("--no_vq", type=int, default=0)
+    p.add_argument("--unfreeze_decoder", type=int, default=0)
+    p.add_argument("--lr_decoder", type=float, default=1e-5)
     p.add_argument("--steps", type=int, default=6000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--lr", type=float, default=2e-4)
@@ -305,6 +311,10 @@ def main():
         adapter.eval()
         for q in list(decoder.parameters()) + list(adapter.parameters()):
             q.requires_grad_(False)
+        if args.unfreeze_decoder:
+            for q in decoder.parameters():
+                q.requires_grad_(True)
+            decoder.train()
         old_flash = ga_module._HAS_FLASH_ATTN
         ga_module._HAS_FLASH_ATTN = False
         log(f"loaded frozen ft2 decoder+adapter from {args.init_ckpt}")
@@ -337,6 +347,8 @@ def main():
             {"params": ctrl_adapter.parameters(), "lr": args.lr},
             {"params": [vq.codebook], "lr": args.lr_cb},
         ]
+        if args.unfreeze_decoder:
+            params.append({"params": decoder.parameters(), "lr": args.lr_decoder})
         opt = torch.optim.AdamW(params, weight_decay=args.weight_decay)
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
         milestones = sorted(set([max(1, args.steps // 4), max(1, args.steps // 2), args.steps]))
@@ -433,7 +445,8 @@ def main():
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = float(torch.nn.utils.clip_grad_norm_(
-                list(enc.parameters()) + list(ctrl_adapter.parameters()) + [vq.codebook], 1.0).item())
+                list(enc.parameters()) + list(ctrl_adapter.parameters()) + [vq.codebook]
+                + (list(decoder.parameters()) if args.unfreeze_decoder else []), 1.0).item())
             opt.step(); sched.step()
             lv = float(loss.detach().item())
             pv = float(perc_loss.detach().item())
@@ -468,13 +481,16 @@ def main():
             if step in milestones:
                 if args.save_at_milestones:
                     ck_path = out_root / "ar" / f"control_{args.tag}_step{step}.pt"
-                    torch.save(dict(
+                    ck_dict = dict(
                         step=step,
                         encoder_state_dict={k: v.detach().cpu() for k, v in enc.state_dict().items()},
                         adapter_state_dict={k: v.detach().cpu() for k, v in ctrl_adapter.state_dict().items()},
                         vq_state_dict={k: v.detach().cpu() for k, v in vq.state_dict().items()},
                         args=vars(args), init_ckpt=args.init_ckpt,
-                    ), ck_path)
+                    )
+                    if args.unfreeze_decoder:
+                        ck_dict["decoder_state_dict"] = {k: v.detach().cpu() for k, v in decoder.state_dict().items()}
+                    torch.save(ck_dict, ck_path)
                     log(f"control ckpt saved {ck_path}")
                 if args.eval_at_milestones and val_items:
                     enc.eval(); ctrl_adapter.eval()
