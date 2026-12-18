@@ -93,30 +93,44 @@ class VectorQuantizer(nn.Module):
         self.codebook = nn.Parameter(torch.randn(codebook_size, dim) * 0.02)
         self.codebook_size = codebook_size
 
-    def forward(self, z):
-        # unit-sphere VQ
+    def forward(self, z, temp=0.1):
+        # unit-sphere VQ with soft-assignment STE + usage entropy to avoid collapse
         z_n = F.normalize(z.float(), dim=-1)
         cb = F.normalize(self.codebook.float(), dim=-1)
-        # z [B, C, D]
         flat = z_n.reshape(-1, z.shape[-1])
-        dist = flat.pow(2).sum(1, keepdim=True) + cb.pow(2).sum(1).unsqueeze(0) - 2.0 * flat @ cb.T
-        labels = dist.argmin(dim=1)
-        q = cb[labels].reshape_as(z_n)
-        commit = (z_n - q.detach()).pow(2).sum(dim=-1).mean()
-        codebook_loss = (z_n.detach() - q).pow(2).sum(dim=-1).mean()
-        z_q_st = z_n + (q - z_n).detach()
-        return z_q_st, labels.reshape(z.shape[:-1]), commit, codebook_loss, z_n
+        sim = flat @ cb.T
+        labels = sim.argmax(dim=1)
+        q_hard = cb[labels].reshape_as(z_n)
+        p = F.softmax(sim / temp, dim=-1)
+        q_soft = (p @ cb).reshape_as(z_n)
+        commit = (z_n - q_hard.detach()).pow(2).sum(dim=-1).mean()
+        codebook_loss = (z_n.detach() - q_hard).pow(2).sum(dim=-1).mean()
+        # usage entropy over the batch (encourage code diversity)
+        p_bar = p.mean(dim=0).clamp_min(1e-8)
+        usage_entropy = -(p_bar * p_bar.log()).sum()
+        usage_loss = -usage_entropy  # minimize negative entropy = maximize entropy
+        z_q_st = q_hard + q_soft - q_soft.detach()
+        return z_q_st, labels.reshape(z.shape[:-1]), commit, codebook_loss, z_n, usage_loss
 
 
 class SetUpdateBlock(nn.Module):
+    """Direct control broadcast + residual MLP update for one set of slots."""
     def __init__(self, width=1024, heads=8, mlp_ratio=2.0):
         super().__init__()
-        self.block = CrossAttentionBlock(width, heads, mlp_ratio)
-        self.alpha = nn.Parameter(torch.tensor(0.05))
+        self.c_proj = nn.Linear(width, width)
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(width),
+            nn.Linear(width, int(width * mlp_ratio)),
+            nn.GELU(),
+            nn.Linear(int(width * mlp_ratio), width),
+        )
+        nn.init.normal_(self.mlp[-1].weight, std=0.01)
+        nn.init.zeros_(self.mlp[-1].bias)
 
     def forward(self, q, c):
-        out = self.block(q, c)
-        return q + self.alpha * (out - q)
+        # q [B,32,W], c [B,1,W]
+        h = q + self.c_proj(c)
+        return q + self.mlp(h)
 
 
 class ControlAdapter(nn.Module):
@@ -204,6 +218,7 @@ def main():
     p.add_argument("--train_extra_parts", nargs="*", default=["/gdata1/zhaojy/datasets/progvc720/part_0005"])
     p.add_argument("--train_clips", type=int, default=2048)
     p.add_argument("--val_clips", type=int, default=64)
+    p.add_argument("--val_file_offset", type=int, default=-1)
     p.add_argument("--train_frames", type=int, default=4)
     p.add_argument("--train_crop", type=int, default=256)
     p.add_argument("--train_qps", nargs="+", type=int, default=[0, 2, 4, 7])
@@ -214,6 +229,7 @@ def main():
     p.add_argument("--codebook_size", type=int, default=256)
     p.add_argument("--commit_weight", type=float, default=0.0125)
     p.add_argument("--cb_weight", type=float, default=0.05)
+    p.add_argument("--usage_weight", type=float, default=0.05)
     p.add_argument("--steps", type=int, default=6000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--lr", type=float, default=2e-4)
@@ -253,7 +269,17 @@ def main():
     all_eval_rows = []
     try:
         # Build/load baseline trajectory caches with ORIGINAL GVC1D model first
-        train_files, val_files = collect_files(args)
+        if args.val_file_offset >= 0:
+            files = []
+            for d in [args.train_part_dir] + list(args.train_extra_parts):
+                files.extend(sorted(Path(d).glob("*.mp4")))
+                log(f"files from {d}: {len(sorted(Path(d).glob('*.mp4')))}")
+            train_files = files[:args.train_clips]
+            off = args.val_file_offset
+            val_files = files[off:off + args.val_clips]
+            log(f"selected train={len(train_files)} val={len(val_files)} (offset={off}) total={len(files)}")
+        else:
+            train_files, val_files = collect_files(args)
         train_items = load_or_build_items(args, train_files, "train", model, dlf,
                                           metric, rec, build_items_from_files)
         val_items = load_or_build_items(args, val_files, "val", model, dlf,
@@ -316,8 +342,8 @@ def main():
         def encode_controls(item):
             image_tokens, mask_tokens, latent, cond_x = build_context(decoder, adapter, item, pos, args.device)
             c_e = enc(image_tokens, mask_tokens, latent, cond_x)
-            c_st, labels, commit, cb_loss, c_norm = vq(c_e)
-            return c_st, labels, commit, cb_loss, c_norm
+            c_st, labels, commit, cb_loss, c_norm, usage_loss = vq(c_e)
+            return c_st, labels, commit, cb_loss, c_norm, usage_loss
 
         @torch.no_grad()
         def eval_controls(probe_name, max_items):
@@ -327,7 +353,7 @@ def main():
             rows = []
             for i, item in enumerate(items):
                 item_dec = cast_item_for_decoder(item, torch.float32, args.device)
-                c_st, labels, _, _, c_norm = encode_controls(item)
+                c_st, labels, _, _, c_norm, _ = encode_controls(item)
                 base = item.get("baseline_metrics", {}) or {}
                 base_bpp = float(item.get("baseline_bpp", 0.0))
                 for variant, controls, kval in [("cont", c_norm, args.n_control)] + [
@@ -375,7 +401,7 @@ def main():
             idx = random.randrange(len(train_items))
             it = train_items[idx]
             item_dec = cast_item_for_decoder(it, torch.float32, args.device)
-            c_st, labels, commit, cb_loss, c_norm = encode_controls(it)
+            c_st, labels, commit, cb_loss, c_norm, usage_loss = encode_controls(it)
             # sample control subset
             if random.random() < args.p_zero:
                 kval = 0
@@ -386,7 +412,8 @@ def main():
             selected = sorted(perm[:kval])
             pred = decode_with_controls(decoder, item_dec, ctrl_adapter, c_st, selected, n_slots=n_slots)
             perc_loss = opt_loss(metric, it["target"], pred, "lpips_dists")
-            loss = perc_loss + args.cb_weight * cb_loss + args.commit_weight * commit
+            loss = (perc_loss + args.cb_weight * cb_loss + args.commit_weight * commit
+                    + args.usage_weight * usage_loss)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = float(torch.nn.utils.clip_grad_norm_(
@@ -394,7 +421,8 @@ def main():
             opt.step(); sched.step()
             lv = float(loss.detach().item())
             pv = float(perc_loss.detach().item())
-            vv = float((args.cb_weight * cb_loss + args.commit_weight * commit).detach().item())
+            vv = float((args.cb_weight * cb_loss + args.commit_weight * commit
+                        + args.usage_weight * usage_loss).detach().item())
             loss_hist.append(lv); perc_hist.append(pv); vq_hist.append(vv)
             labels_window.append(labels.detach().reshape(-1).cpu())
             if len(labels_window) > max(args.log_every, 1):
