@@ -230,6 +230,7 @@ def main():
     p.add_argument("--commit_weight", type=float, default=0.0125)
     p.add_argument("--cb_weight", type=float, default=0.05)
     p.add_argument("--usage_weight", type=float, default=0.05)
+    p.add_argument("--no_vq", type=int, default=0)
     p.add_argument("--steps", type=int, default=6000)
     p.add_argument("--warmup_steps", type=int, default=200)
     p.add_argument("--lr", type=float, default=2e-4)
@@ -342,6 +343,11 @@ def main():
         def encode_controls(item):
             image_tokens, mask_tokens, latent, cond_x = build_context(decoder, adapter, item, pos, args.device)
             c_e = enc(image_tokens, mask_tokens, latent, cond_x)
+            if args.no_vq:
+                c_norm = F.normalize(c_e.float(), dim=-1)
+                labels = torch.zeros(c_norm.shape[:-1], dtype=torch.long, device=c_norm.device)
+                zero = torch.zeros((), device=c_norm.device)
+                return c_norm, labels, zero, zero, c_norm, zero
             c_st, labels, commit, cb_loss, c_norm, usage_loss = vq(c_e)
             return c_st, labels, commit, cb_loss, c_norm, usage_loss
 
@@ -356,9 +362,13 @@ def main():
                 c_st, labels, _, _, c_norm, _ = encode_controls(item)
                 base = item.get("baseline_metrics", {}) or {}
                 base_bpp = float(item.get("baseline_bpp", 0.0))
-                for variant, controls, kval in [("cont", c_norm, args.n_control)] + [
-                    ("vq", c_st, k) for k in args.eval_k
-                ]:
+                if args.no_vq:
+                    variants = [("cont", c_st, k) for k in args.eval_k]
+                else:
+                    variants = [("cont", c_norm, args.n_control)] + [
+                        ("vq", c_st, k) for k in args.eval_k
+                    ]
+                for variant, controls, kval in variants:
                     selected = list(range(kval))
                     pred = decode_with_controls(decoder, item_dec, ctrl_adapter,
                                                 controls, selected, n_slots=n_slots)
@@ -377,7 +387,12 @@ def main():
                 if i == 0 or (i + 1) % 16 == 0:
                     log(f"{probe_name} {i+1}/{len(items)} elapsed={time.time()-t_eval0:.1f}s")
             for variant in ("cont", "vq"):
-                ks = [args.n_control] if variant == "cont" else args.eval_k
+                if args.no_vq and variant == "vq":
+                    continue
+                if args.no_vq and variant == "cont":
+                    ks = args.eval_k
+                else:
+                    ks = [args.n_control] if variant == "cont" else args.eval_k
                 for k in ks:
                     sub = [r for r in rows if r["variant"] == variant and r["K"] == k]
                     if not sub:
@@ -431,11 +446,14 @@ def main():
                 recent = sum(loss_hist[-min(args.log_every, step):]) / min(args.log_every, step)
                 recent_p = sum(perc_hist[-min(args.log_every, step):]) / min(args.log_every, step)
                 recent_v = sum(vq_hist[-min(args.log_every, step):]) / min(args.log_every, step)
-                all_lab = torch.cat(labels_window[-args.log_every:], dim=0)
-                counts = torch.bincount(all_lab, minlength=args.codebook_size)
-                active = int((counts > 0).sum().item())
-                pnz = counts[counts > 0].float()
-                ppl = float(torch.exp(-(pnz / pnz.sum() * (pnz / pnz.sum()).log()).sum()).item()) if active > 0 else 0.0
+                if args.no_vq:
+                    active, ppl = 0, 0.0
+                else:
+                    all_lab = torch.cat(labels_window[-args.log_every:], dim=0)
+                    counts = torch.bincount(all_lab, minlength=args.codebook_size)
+                    active = int((counts > 0).sum().item())
+                    pnz = counts[counts > 0].float()
+                    ppl = float(torch.exp(-(pnz / pnz.sum() * (pnz / pnz.sum()).log()).sum()).item()) if active > 0 else 0.0
                 mem = torch.cuda.max_memory_allocated(args.device) / 1e9
                 log(f"ctrl step {step}/{args.steps} loss={lv:.4f} avg={recent:.4f} "
                     f"perc={pv:.4f} avg_p={recent_p:.4f} vq={vv:.4f} avg_v={recent_v:.4f} "
